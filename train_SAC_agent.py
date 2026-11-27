@@ -60,7 +60,7 @@ def parse_args():
     parser.add_argument("--enable-logger", type=str2bool, default=True, help="Enable logger")
     return parser.parse_args()
 
-def make_env(sim_cfg_path, dc_cfg_path, reward_cfg_path, writer=None, logger=None):
+def make_env(sim_cfg_path, dc_cfg_path, reward_cfg_path, writer=None, logger=None, eval_mode=False):
     import pandas as pd
     from simulation.cluster_manager import DatacenterClusterManager
 
@@ -68,7 +68,10 @@ def make_env(sim_cfg_path, dc_cfg_path, reward_cfg_path, writer=None, logger=Non
     sim_cfg = sim_cfg_full["simulation"]   # Extract the simulation part
     dc_cfg = load_yaml(dc_cfg_path)["datacenters"]
     reward_cfg = load_yaml(reward_cfg_path)["reward"]
-    
+
+    if eval_mode:
+        sim_cfg["randomize_start"] = False
+        sim_cfg["weather_noise"] = False
 
     start = pd.Timestamp(datetime.datetime(sim_cfg["year"], sim_cfg["month"], sim_cfg["init_day"],
                                            sim_cfg["init_hour"], 0, tzinfo=datetime.timezone.utc))
@@ -76,11 +79,13 @@ def make_env(sim_cfg_path, dc_cfg_path, reward_cfg_path, writer=None, logger=Non
 
     cluster = DatacenterClusterManager(
         config_list=dc_cfg, simulation_year=sim_cfg["year"],
-        init_day=int(sim_cfg["month"] * 30.5 + sim_cfg["init_day"]), # Adjusted init_day
+        init_day=start.dayofyear - 1,
         init_hour=sim_cfg["init_hour"], strategy=sim_cfg["strategy"],
         tasks_file_path=sim_cfg["workload_path"],
-        shuffle_datacenter_order=sim_cfg.get("shuffle_datacenters", True), # Use .get for safety
-        cloud_provider=sim_cfg["cloud_provider"], logger=logger
+        shuffle_datacenter_order=False if eval_mode else sim_cfg.get("shuffle_datacenters", False),
+        cloud_provider=sim_cfg["cloud_provider"], logger=logger,
+        randomize_start=False if eval_mode else sim_cfg.get("randomize_start", False),
+        weather_noise=False if eval_mode else sim_cfg.get("weather_noise", False),
     )
     reward_fn = CompositeReward(
         components=reward_cfg["components"],
@@ -122,8 +127,8 @@ def train():
     eval_seed = algo_cfg.get("eval_seed", 4242) # Get from config or use a fixed one
     if logger: logger.info(f"Creating evaluation environment with seed: {eval_seed}")
 
-    env = make_env(args.sim_config, args.dc_config, args.reward_config, writer, logger)
-    eval_env = make_env(args.sim_config, args.dc_config, args.reward_config,writer=None, logger=logger)
+    env = make_env(args.sim_config, args.dc_config, args.reward_config, writer, logger, eval_mode=False)
+    eval_env = make_env(args.sim_config, args.dc_config, args.reward_config, writer=None, logger=logger, eval_mode=True)
     
     single_action_mode = env.single_action_mode
     disable_defer_action = env.disable_defer_action # Get from env
@@ -534,15 +539,12 @@ def train():
                         if single_action_mode:
                             eval_obs_tensor = torch.FloatTensor(eval_obs).unsqueeze(0).to(DEVICE)
                             eval_logits = actor(eval_obs_tensor)
-                            eval_probs = F.softmax(eval_logits, dim=-1)
-                            eval_action_scalar = torch.distributions.Categorical(eval_probs).sample().item()
+                            eval_action_scalar = torch.argmax(eval_logits, dim=-1).item()
                             eval_actions_to_env = eval_action_scalar
                         else: # Multi-task
                             if len(eval_obs) == 0:
                                 eval_actions_list = []
                             else:
-                                # eval_obs_tensor = torch.FloatTensor(eval_obs).to(DEVICE)
-
                                 if eval_obs: # Ensure obs is not empty before trying to stack
                                     eval_obs_numpy_array = np.array(eval_obs, dtype=np.float32)
                                     eval_obs_tensor_actor = torch.from_numpy(eval_obs_numpy_array).to(DEVICE) # [k_t, D_obs_per_task]
@@ -550,8 +552,7 @@ def train():
                                     eval_obs_tensor_actor = torch.empty((0, obs_dim_net), device=DEVICE, dtype=torch.float32)
                     
                                 eval_logits = actor(eval_obs_tensor_actor)
-                                eval_probs = F.softmax(eval_logits, dim=-1)
-                                eval_actions_list = torch.distributions.Categorical(eval_probs).sample().cpu().numpy().tolist()
+                                eval_actions_list = torch.argmax(eval_logits, dim=-1).cpu().numpy().tolist()
                             eval_actions_to_env = eval_actions_list
 
                     eval_next_obs, eval_reward, eval_done_ep, eval_truncated_ep, _ = eval_env.step(eval_actions_to_env)

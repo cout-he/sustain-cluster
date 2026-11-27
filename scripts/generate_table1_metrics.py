@@ -114,6 +114,9 @@ def make_eval_env(strategy_to_eval, base_sim_cfg_dict, base_dc_cfg_dict, base_re
 
     # Extract the simulation part for TaskSchedulingEnv
     sim_cfg_for_env = sim_cfg_dict_run["simulation"]
+    if eval_mode:
+        sim_cfg_for_env["randomize_start"] = False
+        sim_cfg_for_env["weather_noise"] = False
 
     start = pd.Timestamp(datetime.datetime(sim_cfg_for_env["year"], sim_cfg_for_env["month"], sim_cfg_for_env["init_day"],
                                            sim_cfg_for_env["init_hour"], 0, tzinfo=datetime.timezone.utc))
@@ -122,13 +125,15 @@ def make_eval_env(strategy_to_eval, base_sim_cfg_dict, base_dc_cfg_dict, base_re
     cluster = DatacenterClusterManager(
         config_list=dc_cfg_dict_run["datacenters"], # Use copied and potentially modified config
         simulation_year=sim_cfg_for_env["year"],
-        init_day=int(sim_cfg_for_env["month"] * 30.5 + sim_cfg_for_env["init_day"]),
+        init_day=start.dayofyear - 1,
         init_hour=sim_cfg_for_env["init_hour"],
         strategy=sim_cfg_for_env["strategy"],
         tasks_file_path=sim_cfg_for_env["workload_path"],
-        shuffle_datacenter_order=not eval_mode,
+        shuffle_datacenter_order=False if eval_mode else sim_cfg_for_env.get("shuffle_datacenters", False),
         cloud_provider=sim_cfg_for_env["cloud_provider"],
-        logger=logger
+        logger=logger,
+        randomize_start=False if eval_mode else sim_cfg_for_env.get("randomize_start", False),
+        weather_noise=False if eval_mode else sim_cfg_for_env.get("weather_noise", False),
     )
     reward_fn = CompositeReward(
         components=reward_cfg_dict_run["reward"]["components"],

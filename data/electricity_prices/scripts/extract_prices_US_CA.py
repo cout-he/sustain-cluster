@@ -81,7 +81,9 @@ def fetch_yearly_data(year):
     if all_data:
         df_all = pd.concat(all_data).sort_values("datetime")
         df_all.rename(columns={"datetime": "Datetime", "price": "Price (USD/MWh)"}, inplace=True)
-        df_all["Datetime"] = df_all["Datetime"].dt.tz_convert(None)
+        # Preserve UTC timezone offset (+00:00) so downstream standardization
+        # does not misinterpret GMT timestamps as California local time.
+        df_all["Datetime"] = pd.to_datetime(df_all["Datetime"], utc=True)
         return df_all
     else:
         return pd.DataFrame()

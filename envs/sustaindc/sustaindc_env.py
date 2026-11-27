@@ -60,6 +60,8 @@ class SustainDC(gym.Env):
         
         self.dc_config_file = env_config['dc_config_file']
         self.timezone_shift = env_config['timezone_shift']
+        self.weather_noise = env_config.get('weather_noise', False)
+        self.weather_roll_days_max = env_config.get('weather_roll_days_max', 0)
         
         # Assign month according to worker index, if available
         if hasattr(env_config, 'worker_index'):
@@ -292,22 +294,29 @@ class SustainDC(gym.Env):
         self.simulation_year = init_year
         self.t_m = Time_Manager(init_day, timezone_shift=self.timezone_shift)
         self.ci_manager = CI_Manager(location=self.location, simulation_year=self.simulation_year, timezone_shift=self.timezone_shift)
-        self.weather_manager = Weather_Manager(location=self.location, simulation_year=self.simulation_year, timezone_shift=self.timezone_shift)
+        self.weather_manager = Weather_Manager(
+            location=self.location,
+            simulation_year=self.simulation_year,
+            timezone_shift=self.timezone_shift,
+            add_noise=self.weather_noise,
+            roll_days_max=self.weather_roll_days_max,
+        )
         self.price_manager = ElectricityPrice_Manager(location=self.location, simulation_year=self.simulation_year, timezone_shift=self.timezone_shift)
 
         # Reset termination and reward flags for all agents
         self.ls_terminated = self.dc_terminated = self.bat_terminated = False
         self.ls_truncated = self.dc_truncated = self.bat_truncated = False
 
-        # Adjust based on local timezone
-        local_init_day = (init_day + int((init_hour + self.timezone_shift) / 24)) % 365
+        # Local clock for Time_Manager (using floor division for negative timezone shifts)
+        local_init_day = (init_day + (init_hour + self.timezone_shift) // 24) % 365
         local_init_hour = (init_hour + self.timezone_shift) % 24
         self.current_hour = local_init_hour
-        
+
         t_i = self.t_m.reset(init_day=local_init_day, init_hour=local_init_hour, seed=seed)
-        temp, norm_temp, wet_bulb, norm_wet_bulb = self.weather_manager.reset(init_day=local_init_day, init_hour=local_init_hour, seed=seed)
-        ci_i, ci_i_future, ci_i_denorm = self.ci_manager.reset(init_day=local_init_day, init_hour=local_init_hour, seed=seed)
-        price_i = self.price_manager.reset(init_day=local_init_day, init_hour=local_init_hour, seed=seed)
+        # All environmental time series (weather, CI, price) are indexed in UTC
+        temp, norm_temp, wet_bulb, norm_wet_bulb = self.weather_manager.reset(init_day=init_day, init_hour=init_hour, seed=seed)
+        ci_i, ci_i_future, ci_i_denorm = self.ci_manager.reset(init_day=init_day, init_hour=init_hour, seed=seed)
+        price_i = self.price_manager.reset(init_day=init_day, init_hour=init_hour, seed=seed)
 
         # Reset sub-environments
         try:
@@ -361,7 +370,7 @@ class SustainDC(gym.Env):
     
     def step(self, action_dict, logger):
         """
-        Step the environment.
+        Step the environment for the current timestep t, then advance managers to t+1.
 
         Args:
             action_dict: Dictionary of actions of each agent defined in self.agents.
@@ -376,17 +385,13 @@ class SustainDC(gym.Env):
         obs, rew, terminateds, truncateds, info = {}, {}, {}, {}, {}
         terminateds["__all__"] = False
         truncateds["__all__"] = False
-        
-        # Perform actions for each agent and update their respective environments
-        self._perform_actions(action_dict)
-    
-        # Step the managers (time, workload, weather, CI) (t+1)
-        day, hour, t_i, manager_done = self.t_m.step()
-        # workload = self.workload_m.step()
-        temp, norm_temp, wet_bulb, norm_wet_bulb = self.weather_manager.step()
-        ci_i, ci_i_future, ci_i_denorm = self.ci_manager.step()
-        price_i = self.price_manager.step()
-        
+
+        # Read current timestep t environmental signals BEFORE advancing managers
+        day, hour, t_i, manager_done = self.t_m.get_current_state()
+        temp, norm_temp, wet_bulb, norm_wet_bulb = self.weather_manager.get_current_state()
+        ci_i, ci_i_future, ci_i_denorm = self.ci_manager.get_current_state()
+        price_i = self.price_manager.get_current_price()
+
         # New logic for the task execution scheduler
         self.current_hour = hour
 
@@ -403,49 +408,42 @@ class SustainDC(gym.Env):
                 num_tasks_assigned += 1
                 routed_tasks_this_step.append(task)
 
+        # **3. Log resource utilization for step t**
+        used_cores = max(0.0, round(self.total_cores, 6) - round(self.available_cores, 6))
+        used_gpu = max(0.0, round(self.total_gpus, 6) - round(self.available_gpus, 6))
+        used_mem = max(0.0, round(self.total_mem_GB, 6) - round(self.available_mem, 6))
 
-        # **3. Log resource utilization**
-        used_cores = round(self.total_cores, 6) - round(self.available_cores, 6)
-        used_gpu = round(self.total_gpus, 6) - round(self.available_gpus, 6)
-        used_mem = round(self.total_mem_GB, 6) - round(self.available_mem, 6)
+        cpu_workload = min(1.0, used_cores / self.total_cores) if self.total_cores > 0 else 0.0
+        gpu_workload = min(1.0, used_gpu / self.total_gpus) if self.total_gpus > 0 else 0.0
+        mem_util = min(1.0, used_mem / self.total_mem_GB) if self.total_mem_GB > 0 else 0.0
 
-        # Convert used_cores => HPC environment usage
-        # e.g. self.dc_env.set_shifted_wklds(used_cores / self.total_cores) or similar
-        # HPC environment can produce the final usage metrics
-        # I need a value between 0 and 1 for the workload.
-        # At this time, we are only focused on the cpu usage.
-        cpu_workload = used_cores / self.total_cores
-        gpu_workload = used_gpu / self.total_gpus
-        mem_util = used_mem / self.total_mem_GB
-        # print(f"[{self.current_time_task}] DC:{self.dc_id} Running: {len(self.running_tasks)}, Pending: {len(self.pending_tasks)}")
         if logger:
             logger.info(f"[{self.current_time_task}] DC:{self.dc_id} Running: {len(self.running_tasks)}, Pending: {len(self.pending_tasks)}")
 
-        # Update environment states with new values from managers
+        # **4. Push step t workload, weather, and CI into sub-environments BEFORE stepping them**
         self._update_environments(cpu_workload, gpu_workload, mem_util, temp, wet_bulb, ci_i_denorm, ci_i_future, day, hour)
 
-        # Create observations for the next step based on updated environment states
-        # Populate observation dictionary based on updated states
-        obs = self._populate_observation_dict()
+        # **5. Execute IT/HVAC physics and battery step for timestep t**
+        self._perform_actions(action_dict)
 
-        # Update the self.infos dictionary, similar to how it's done in the reset method
+        # Update the self.infos dictionary for timestep t
         self.infos = {
             'agent_dc': self.dc_info,
             'agent_bat': self.bat_info,
             '__common__': {
                 'time': t_i,
-                # 'workload': workload,
                 'weather': temp,
                 'ci': ci_i_denorm,
-                'price_USD_kwh': price_i,
+                'price_USD_mwh': price_i,
+                'price_USD_kwh': price_i / 1000.0,  # True $/kWh converted from $/MWh
                 'routed_tasks_this_step': routed_tasks_this_step,
             }
         }
         
         sla_stats = {
-                    "met": 0,
-                    "violated": 0,
-                    }
+            "met": 0,
+            "violated": 0,
+        }
 
         for task in finished_tasks:
             if task.sla_met:
@@ -454,20 +452,18 @@ class SustainDC(gym.Env):
                 sla_stats["violated"] += 1
         
         # Calculate percentages
-        cpu_util = used_cores / self.total_cores
-        gpu_util = used_gpu / self.total_gpus
-        mem_util = used_mem / self.total_mem_GB
+        cpu_util = cpu_workload
+        gpu_util = gpu_workload
 
         # Compute number of tasks
         running_count = len(self.running_tasks)
         pending_count = len(self.pending_tasks)
 
-        # Estimate energy cost
+        # Estimate energy cost and CO2 emissions for timestep t
         energy_kwh = self.bat_info.get("bat_total_energy_with_battery_KWh", 0)
-        energy_cost_USD = energy_kwh * price_i/1000  # Assuming price_i is in $ per kWh
-        energy_ci = self.bat_info.get("bat_avg_CI", 0)  # Average carbon intensity in gCO₂eq/kWh
-        # Estimate CO₂ emissions, ci_i is in gCO₂eq/kWh
-        carbon_emissions_kg = energy_kwh * energy_ci / 1000  # Convert gCO₂eq to kgCO₂eq
+        energy_cost_USD = energy_kwh * (price_i / 1000.0)  # price_i is in USD/MWh -> USD/kWh
+        energy_ci = self.bat_info.get("bat_avg_CI", ci_i_denorm)  # Carbon intensity in gCO2eq/kWh
+        carbon_emissions_kg = energy_kwh * energy_ci / 1000.0  # Convert gCO2eq to kgCO2eq
 
         # Add to common info
         self.infos["__common__"].update({
@@ -479,18 +475,23 @@ class SustainDC(gym.Env):
             "pending_tasks": pending_count,
             "tasks_assigned": num_tasks_assigned,
 
-            # "dc_total_power_kW": self.dc_info.get("dc_total_power_kW", None),
             "energy_consumption_kwh": energy_kwh,
-            "tasks_finished_this_step_objects": finished_tasks, # Add the list of objects
+            "tasks_finished_this_step_objects": finished_tasks,
             "finished_tasks_count": len(finished_tasks),
 
             "energy_cost_USD": energy_cost_USD,
             "carbon_emissions_kg": carbon_emissions_kg,
             "__sla__": sla_stats,
             "hvac_setpoint_c": self.current_crac_setpoint
-
         })
 
+        # **6. Advance managers to t+1 for the next observation / decision step**
+        self.t_m.step()
+        self.weather_manager.step()
+        self.ci_manager.step()
+        self.price_manager.step()
+
+        obs = self._populate_observation_dict()
         return obs, rew, terminateds, truncateds, self.infos
 
 

@@ -8,7 +8,9 @@ simulation:
 
   workload_path: "data/workload/alibaba_2020_dataset/result_df_full_year_2020.pkl"
   cloud_provider: "aws"
-  shuffle_datacenters: true
+  shuffle_datacenters: false
+  randomize_start: false
+  weather_noise: false
   strategy: "manual_rl"
   use_tensorboard: true
   log_dir: "runs/train_run"

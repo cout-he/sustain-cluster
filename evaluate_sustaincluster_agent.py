@@ -117,6 +117,9 @@ def make_eval_env(strategy_to_eval, base_sim_cfg_dict, base_dc_cfg_dict, base_re
 
     # Extract the simulation part for TaskSchedulingEnv
     sim_cfg_for_env = sim_cfg_dict_run["simulation"]
+    if eval_mode:
+        sim_cfg_for_env["randomize_start"] = False
+        sim_cfg_for_env["weather_noise"] = False
 
     start = pd.Timestamp(datetime.datetime(sim_cfg_for_env["year"], sim_cfg_for_env["month"], sim_cfg_for_env["init_day"],
                                            sim_cfg_for_env["init_hour"], 0, tzinfo=datetime.timezone.utc))
@@ -125,13 +128,15 @@ def make_eval_env(strategy_to_eval, base_sim_cfg_dict, base_dc_cfg_dict, base_re
     cluster = DatacenterClusterManager(
         config_list=dc_cfg_dict_run["datacenters"], # Use copied and potentially modified config
         simulation_year=sim_cfg_for_env["year"],
-        init_day=int(sim_cfg_for_env["month"] * 30.5 + sim_cfg_for_env["init_day"]),
+        init_day=start.dayofyear - 1,
         init_hour=sim_cfg_for_env["init_hour"],
         strategy=sim_cfg_for_env["strategy"],
         tasks_file_path=sim_cfg_for_env["workload_path"],
-        shuffle_datacenter_order=not eval_mode,
+        shuffle_datacenter_order=False if eval_mode else sim_cfg_for_env.get("shuffle_datacenters", False),
         cloud_provider=sim_cfg_for_env["cloud_provider"],
-        logger=logger
+        logger=logger,
+        randomize_start=False if eval_mode else sim_cfg_for_env.get("randomize_start", False),
+        weather_noise=False if eval_mode else sim_cfg_for_env.get("weather_noise", False),
     )
     reward_fn = CompositeReward(
         components=reward_cfg_dict_run["reward"]["components"],
@@ -247,7 +252,7 @@ else: # RBC
     env_create_single_action_mode = initial_env_single_action_mode # RBCs don't have a single/multi mode
     env = make_eval_env(strategy_to_eval, base_sim_cfg_dict, base_dc_cfg_dict, base_reward_cfg_dict,
                         EVALUATION_DURATION_DAYS, seed,
-                        {'eval_disable_defer': env_create_disable_defer},
+                        env_disable_defer_flag=env_create_disable_defer,
                         env_single_action_mode_flag=env_create_single_action_mode)
 
 
@@ -378,21 +383,31 @@ for step_info in all_infos_step:
         ite_energy_all_steps.append(ite_power_kw_step * (15.0/60.0)) # kWh
 
 
+total_dc_energy_cost = sum(info_step['datacenter_infos'][dc]['__common__']['energy_cost_USD'] for info_step in all_infos_step for dc in info_step['datacenter_infos'])
+total_dc_energy_kwh = sum(info_step['datacenter_infos'][dc]['__common__']['energy_consumption_kwh'] for info_step in all_infos_step for dc in info_step['datacenter_infos'])
+total_dc_carbon_kg = sum(info_step['datacenter_infos'][dc]['__common__']['carbon_emissions_kg'] for info_step in all_infos_step for dc in info_step['datacenter_infos'])
+total_tx_energy_kwh = sum(info_step.get('transmission_energy_total_kwh', info_step.get('total_energy_kwh', 0.0)) for info_step in all_infos_step)
+total_tx_carbon_kg = sum(info_step.get('transmission_emissions_total_kg', info_step.get('total_emissions_kg', 0.0)) for info_step in all_infos_step)
+total_tx_cost_usd = sum(info_step['transmission_cost_total_usd'] for info_step in all_infos_step)
+
 results = {
     "Controller": controller_config['name'], "Seed": seed,
-    "Total Energy Cost (USD)": sum(info_step['datacenter_infos'][dc]['__common__']['energy_cost_USD'] for info_step in all_infos_step for dc in info_step['datacenter_infos']),
-    "Total Energy (kWh)": sum(info_step['datacenter_infos'][dc]['__common__']['energy_consumption_kwh'] for info_step in all_infos_step for dc in info_step['datacenter_infos']),
-    "Total CO2 (kg)": sum(info_step['datacenter_infos'][dc]['__common__']['carbon_emissions_kg'] for info_step in all_infos_step for dc in info_step['datacenter_infos']),
-    "Total SLA Violations": sum(info_step['datacenter_infos'][dc]['__common__']['__sla__']['violated'] for info_step in all_infos_step for dc in info_step['datacenter_infos']),
-    "SLA Violation Rate (%)": (sum(info_step['datacenter_infos'][dc]['__common__']['__sla__']['violated'] for info_step in all_infos_step for dc in info_step['datacenter_infos']) / \
-                            (sum(info_step['datacenter_infos'][dc]['__common__']['__sla__']['met'] for info_step in all_infos_step for dc in info_step['datacenter_infos']) + \
-                            sum(info_step['datacenter_infos'][dc]['__common__']['__sla__']['violated'] for info_step in all_infos_step for dc in info_step['datacenter_infos']) + 1e-6)) * 100,
-    "Total Transmission Cost (USD)": sum(info_step['transmission_cost_total_usd'] for info_step in all_infos_step),
+    "Total Energy Cost (USD)": total_dc_energy_cost,
+    "Total Transmission Cost (USD)": total_tx_cost_usd,
+    "Total Operational Cost (USD)": total_dc_energy_cost + total_tx_cost_usd,
+    "Total DC Energy (kWh)": total_dc_energy_kwh,
+    "Total Transmission Energy (kWh)": total_tx_energy_kwh,
+    "Total Energy (kWh)": total_dc_energy_kwh + total_tx_energy_kwh,
+    "Total DC CO2 (kg)": total_dc_carbon_kg,
+    "Total Transmission CO2 (kg)": total_tx_carbon_kg,
+    "Total CO2 (kg)": total_dc_carbon_kg + total_tx_carbon_kg,
+    "Total SLA Violations": total_sla_violated,
+    "SLA Violation Rate (%)": (total_sla_violated / (total_sla_met + total_sla_violated + 1e-6)) * 100,
     "Avg CPU Util (%)": np.mean(cpu_utils_all_steps) if cpu_utils_all_steps else 0,
     "Avg GPU Util (%)": np.mean(gpu_utils_all_steps) if gpu_utils_all_steps else 0,
     "Avg MEM Util (%)": np.mean(mem_utils_all_steps) if mem_utils_all_steps else 0,
     "Total Water Usage (L)": sum(water_usage_all_steps),
-    "Average PUE": (sum(info_step['datacenter_infos'][dc]['__common__']['energy_consumption_kwh'] for info_step in all_infos_step for dc in info_step['datacenter_infos'])) / (sum(ite_energy_all_steps) + 1e-6) if sum(ite_energy_all_steps) > 0 else np.nan,
+    "Average PUE": total_dc_energy_kwh / (sum(ite_energy_all_steps) + 1e-6) if sum(ite_energy_all_steps) > 0 else np.nan,
     "Total Tasks Deferred": total_deferred_tasks_in_run,
 }
 logger.info(f"--- Finished Eval: {controller_config['name']} | Seed: {seed} ---")

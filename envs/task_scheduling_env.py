@@ -32,6 +32,8 @@ class TaskSchedulingEnv(gym.Env):
         super().__init__()
         self.cluster_manager = cluster_manager
         self.logger = getattr(self.cluster_manager, "logger", None)
+        self.base_start_time = start_time
+        self.duration = end_time - start_time
         self.start_time = start_time
         self.end_time = end_time
         self.time_step = pd.Timedelta(minutes=15)
@@ -41,8 +43,13 @@ class TaskSchedulingEnv(gym.Env):
 
         self.pending_tasks = []
         self.deferred_tasks = []
-        # queue of (arrival_time: Timestamp, task: Task, dest_dc_name: str)
-        self.in_transit_tasks = []
+        # Share the cluster manager's in-transit queue so RL and RBC use identical transit semantics
+        self.in_transit_tasks = self.cluster_manager.in_transit_tasks
+        self.randomize_start = (
+            sim_config.get("randomize_start", getattr(self.cluster_manager, "randomize_start", False))
+            if sim_config is not None
+            else getattr(self.cluster_manager, "randomize_start", False)
+        )
 
         self.current_task = None
         self.global_step = 0  # Used to track time for TensorBoard logs
@@ -238,13 +245,38 @@ class TaskSchedulingEnv(gym.Env):
         seed = current_reset_seed
         super().reset(seed=seed) # Gymnasium expects options, but we don't use them yet
         random.seed(seed) # Set random seed for reproducibility
-        self.current_time = self.start_time
-        self.cluster_manager.reset(seed=seed) # Pass seed to cluster manager
-        
-        # print(f"Resetting environment with seed {seed} at time {self.current_time}")
+
+        # Determine synchronized UTC start time for both task loop and all DC environmental managers
+        if self.randomize_start:
+            rng = np.random.default_rng(seed)
+            day_offset = int(rng.integers(-7, 8))
+            hour_offset = int(rng.integers(0, 24))
+            candidate = self.base_start_time.normalize() + pd.Timedelta(days=day_offset, hours=hour_offset)
+            year_start = pd.Timestamp(year=self.base_start_time.year, month=1, day=1, tz="UTC")
+            year_end = pd.Timestamp(year=self.base_start_time.year, month=12, day=31, hour=23, tz="UTC") - self.duration
+            if candidate < year_start:
+                candidate = year_start
+            elif candidate > year_end:
+                candidate = year_end
+            episode_start = candidate
+        else:
+            episode_start = self.base_start_time
+
+        self.start_time = episode_start
+        self.end_time = episode_start + self.duration
+        self.current_time = episode_start
+
+        utc_init_day = episode_start.dayofyear - 1  # 0-indexed UTC day of year
+        utc_init_hour = episode_start.hour
+        self.cluster_manager.reset(
+            seed=seed,
+            init_year=episode_start.year,
+            init_day=utc_init_day,
+            init_hour=utc_init_hour,
+        )
 
         self.deferred_tasks.clear()
-        self.in_transit_tasks.clear()
+        self.in_transit_tasks = self.cluster_manager.in_transit_tasks
         self._load_new_tasks() # Load initial tasks for current_time
 
         self.global_step = 0 # Reset TensorBoard step counter
@@ -253,24 +285,15 @@ class TaskSchedulingEnv(gym.Env):
 
 
     def step(self, actions): # actions is a single int if single_action_mode else list
-        # ... (existing in_transit_tasks logic) ...
-        remaining_in_transit = []
-        for arrival_time, task, dc_name in self.in_transit_tasks:
-            if arrival_time <= self.current_time:
-                self.cluster_manager.datacenters[dc_name].pending_tasks.append(task)
-                if self.logger:
-                    self.logger.info(f"[{self.current_time}] Task {task.job_name} arrived at {dc_name}")
-            else:
-                remaining_in_transit.append((arrival_time, task, dc_name))
-        self.in_transit_tasks = remaining_in_transit
+        # Deliver any in-transit tasks that have arrived by current_time
+        self.cluster_manager.deliver_arrived_tasks(self.current_time, self.logger)
 
         dc_list_values = list(self.cluster_manager.datacenters.values()) # For direct indexing
+        dc_id_to_name = {dc.dc_id: name for name, dc in self.cluster_manager.datacenters.items()}
 
         # --- Adapt action processing based on mode ---
         if self.single_action_mode:
             if not self.current_tasks: # No tasks to act upon
-                # if self.logger and actions is not None and actions != []: # Log if action provided for no tasks
-                    #  self.logger.warning(f"[{self.current_time}] Received action {actions} but no current tasks.")
                 processed_actions_count = 0
             else:
                 single_action_taken = actions # actions is a single integer
@@ -287,11 +310,10 @@ class TaskSchedulingEnv(gym.Env):
                 for task_idx, task in enumerate(self.current_tasks):
                     # Apply SLA check
                     if self.current_time > task.sla_deadline:
-                        origin_dc_obj = next(dc for dc in dc_list_values if dc.dc_id == task.origin_dc_id)
-                        origin_dc_obj.pending_tasks.append(task)
-                        task.dest_dc_id = origin_dc_obj.dc_id; task.dest_dc = origin_dc_obj
+                        origin_dc_name = dc_id_to_name[task.origin_dc_id]
+                        self.cluster_manager.route_task(task, origin_dc_name, self.current_time, self.logger)
                         if self.logger:
-                            self.logger.info(f"[{self.current_time}] Task {task.job_name} exceeded SLA. Forced to origin DC{origin_dc_obj.dc_id}.")
+                            self.logger.info(f"[{self.current_time}] Task {task.job_name} exceeded SLA. Forced to origin DC{task.origin_dc_id}.")
                         continue
 
                     if single_action_taken == 0: # Defer all
@@ -300,18 +322,10 @@ class TaskSchedulingEnv(gym.Env):
                         if self.logger:
                             self.logger.info(f"[{self.current_time}] Task {task.job_name} (batch) deferred.")
                             
-                    else: # Assign all to the chosen DC
+                    else: # Assign all to the chosen DC using unified delay rule
                         dest_dc_chosen_by_agent = dc_list_values[single_action_taken - 1]
-                        task.dest_dc_id = dest_dc_chosen_by_agent.dc_id
-                        task.dest_dc = dest_dc_chosen_by_agent
-                        # Handle transmission delay for this task
-                        origin_loc = self.cluster_manager.get_dc_location(task.origin_dc_id)
-                        dest_loc = dest_dc_chosen_by_agent.location
-                        delay_s = get_transmission_delay(origin_loc, dest_loc, self.cluster_manager.cloud_provider, task.bandwidth_gb)
-                        arrival_ts = self.current_time + pd.to_timedelta(delay_s, unit='s')
-                        dest_dc_name = next(name for name, dc_obj in self.cluster_manager.datacenters.items() if dc_obj.dc_id == task.dest_dc_id)
-                        self.in_transit_tasks.append((arrival_ts, task, dest_dc_name))
-                        
+                        dest_dc_name = dc_id_to_name[dest_dc_chosen_by_agent.dc_id]
+                        delay_s = self.cluster_manager.route_task(task, dest_dc_name, self.current_time, self.logger)
                         if self.logger:
                             self.logger.info(f"[{self.current_time}] Task {task.job_name} (batch) routed to DC{task.dest_dc_id}, delay={delay_s:.1f}s.")
         else: # Multi-action mode (original logic)
@@ -329,13 +343,11 @@ class TaskSchedulingEnv(gym.Env):
                     # Agent outputs 0 (defer) or 1 to N (DCs) for this task
                     action_for_task = action_for_task
             
-                # ... (existing per-task action processing logic for defer/assign with delay) ...
                 if self.current_time > task.sla_deadline:
-                    origin_dc_obj = next(dc for dc in dc_list_values if dc.dc_id == task.origin_dc_id)
-                    origin_dc_obj.pending_tasks.append(task)
-                    task.dest_dc_id = origin_dc_obj.dc_id; task.dest_dc = origin_dc_obj
+                    origin_dc_name = dc_id_to_name[task.origin_dc_id]
+                    self.cluster_manager.route_task(task, origin_dc_name, self.current_time, self.logger)
                     if self.logger:
-                        self.logger.info(f"[{self.current_time}] Task {task.job_name} exceeded SLA. Forced to origin DC{origin_dc_obj.dc_id}.")
+                        self.logger.info(f"[{self.current_time}] Task {task.job_name} exceeded SLA. Forced to origin DC{task.origin_dc_id}.")
                     continue
                 if action_for_task == 0:
                     self.deferred_tasks.append(task)
@@ -344,25 +356,18 @@ class TaskSchedulingEnv(gym.Env):
                         self.logger.info(f"[{self.current_time}] Task {task.job_name} (individual) deferred.")
                 else:
                     dest_dc_chosen_by_agent = dc_list_values[action_for_task - 1]
-                    task.dest_dc_id = dest_dc_chosen_by_agent.dc_id
-                    task.dest_dc = dest_dc_chosen_by_agent
-                    origin_loc = self.cluster_manager.get_dc_location(task.origin_dc_id)
-                    dest_loc = dest_dc_chosen_by_agent.location
-                    delay_s = get_transmission_delay(origin_loc, dest_loc, self.cluster_manager.cloud_provider, task.bandwidth_gb)
-                    arrival_ts = self.current_time + pd.to_timedelta(delay_s, unit='s')
-                    dest_dc_name = next(name for name, dc_obj in self.cluster_manager.datacenters.items() if dc_obj.dc_id == task.dest_dc_id)
-                    self.in_transit_tasks.append((arrival_ts, task, dest_dc_name))
+                    dest_dc_name = dc_id_to_name[dest_dc_chosen_by_agent.dc_id]
+                    delay_s = self.cluster_manager.route_task(task, dest_dc_name, self.current_time, self.logger)
                     if self.logger:
                         self.logger.info(f"[{self.current_time}] Task {task.job_name} (individual) routed to DC{task.dest_dc_id}, delay={delay_s:.1f}s.")
 
-        # === Step cluster manager, calculate reward, advance time (existing logic) ===
+        # === Step cluster manager, calculate reward, advance time ===
         results = self.cluster_manager.step(self.current_time, logger=self.logger)
         if self.reward_fn:
             reward = self.reward_fn(cluster_info=results, current_tasks=self.current_tasks, current_time=self.current_time)
         else: reward = 0.0
 
         if self.writer and self.reward_fn:
-            # ... (existing TensorBoard logging) ...
             if hasattr(self.reward_fn, "get_last_components"):
                 for name, value in self.reward_fn.get_last_components().items():
                     self.writer.add_scalar(f"RewardComponents/{name}", value, self.global_step)
@@ -376,12 +381,36 @@ class TaskSchedulingEnv(gym.Env):
         truncated = done # For now, done and truncated are the same
 
         obs_next = self._get_obs() # Generate next observation based on new self.current_tasks
+        dc_energy_kwh = sum(
+            dc_info["__common__"].get("energy_consumption_kwh", 0.0)
+            for dc_info in results["datacenter_infos"].values()
+        )
+        dc_energy_cost_usd = sum(
+            dc_info["__common__"].get("energy_cost_USD", 0.0)
+            for dc_info in results["datacenter_infos"].values()
+        )
+        dc_emissions_kg = sum(
+            dc_info["__common__"].get("carbon_emissions_kg", 0.0)
+            for dc_info in results["datacenter_infos"].values()
+        )
+        tx_energy_kwh = results.get("transmission_energy_total_kwh", 0.0)
+        tx_emissions_kg = results.get("transmission_emissions_total_kg", 0.0)
+        tx_cost_usd = results.get("transmission_cost_total_usd", 0.0)
+
         info = {
-            "total_energy_kwh": results.get("transmission_energy_total_kwh", 0), # Example, adjust keys
-            "total_emissions_kg": results.get("transmission_emissions_total_kg", 0), # Example
-            "scheduled_tasks_this_step": processed_actions_count, # How many actions were processed
+            "total_energy_kwh": tx_energy_kwh,  # Legacy key: transmission energy for backward compatibility
+            "total_emissions_kg": tx_emissions_kg,  # Legacy key: transmission emissions for backward compatibility
+            "transmission_energy_total_kwh": tx_energy_kwh,
+            "transmission_emissions_total_kg": tx_emissions_kg,
+            "transmission_cost_total_usd": tx_cost_usd,
+            "total_dc_energy_kwh": dc_energy_kwh,
+            "total_dc_energy_cost_usd": dc_energy_cost_usd,
+            "total_dc_emissions_kg": dc_emissions_kg,
+            "total_energy_kwh_this_step": dc_energy_kwh + tx_energy_kwh,
+            "total_energy_cost_usd_this_step": dc_energy_cost_usd + tx_cost_usd,
+            "total_emissions_kg_this_step": dc_emissions_kg + tx_emissions_kg,
+            "scheduled_tasks_this_step": processed_actions_count,
             "datacenter_infos": results["datacenter_infos"],
-            "transmission_cost_total_usd" : results["transmission_cost_total_usd"],
         }
         return obs_next, reward, done, truncated, info
     

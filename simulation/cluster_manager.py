@@ -13,6 +13,7 @@ from rl_components.task import Task
 from utils.transmission_cost_loader import load_transmission_matrix
 from utils.transmission_region_mapper import map_location_to_region
 from utils.workload_utils import assign_task_origins, extract_tasks_from_row
+from data.network_cost.network_delay import get_transmission_delay
 
 class DatacenterClusterManager:
     """
@@ -26,23 +27,32 @@ class DatacenterClusterManager:
     and computes detailed info at each timestep.
     """
     def __init__(self, config_list, simulation_year, init_day, init_hour, strategy="priority_order", 
-                 tasks_file_path=None, shuffle_datacenter_order=True, cloud_provider="gcp", logger=None):
+                 tasks_file_path=None, shuffle_datacenter_order=False, cloud_provider="gcp", logger=None,
+                 randomize_start=False, weather_noise=False, weather_roll_days_max=0):
         """
         Initializes multiple datacenters using SustainDC and loads tasks.
 
         Args:
             config_list (list): List of datacenter configuration dictionaries.
             simulation_year (int): Simulation year to use.
-            init_day (int): Initial day of the simulation.
-            init_hour (int): Initial hour of the simulation.
+            init_day (int): Initial UTC day of year (0-indexed).
+            init_hour (int): Initial UTC hour (0-23).
             strategy (str): Task distribution strategy.
             tasks_file_path (str, optional): Path to the tasks pickle file.
+            shuffle_datacenter_order (bool): Whether to shuffle DC dictionary order on reset. Defaults to False.
+            cloud_provider (str): Cloud provider for transmission cost and delay lookup.
+            logger (logging.Logger, optional): Logger instance.
+            randomize_start (bool): Whether to randomize start day/hour when reset() is called without explicit UTC time.
+            weather_noise (bool): Whether to enable coherent noise in Weather_Manager.
+            weather_roll_days_max (int): Max random day roll in Weather_Manager (0 disables rolling).
         """
         # Inject simulation parameters into each datacenter's configuration
         for config in config_list:
             config['simulation_year'] = simulation_year
             config['init_day'] = init_day
             config['init_hour'] = init_hour
+            config['weather_noise'] = weather_noise
+            config['weather_roll_days_max'] = weather_roll_days_max
             
             # Convert CPU/GPU/MEM to estimated MW
             total_cores = config["total_cores"]
@@ -63,6 +73,9 @@ class DatacenterClusterManager:
         self.init_day = init_day
         self.init_hour = init_hour
         self.shuffle_datacenter_order = shuffle_datacenter_order
+        self.randomize_start = randomize_start
+        self.step_duration_s = 15 * 60.0
+        self.in_transit_tasks = []
         
         self.cloud_provider = cloud_provider
         self.transmission_matrix = load_transmission_matrix(cloud_provider)
@@ -90,45 +103,88 @@ class DatacenterClusterManager:
                             "local_only": DistributeLocalOnly(),
                         }
 
-    def reset(self, seed=None):
+    def reset(self, seed=None, init_year=None, init_day=None, init_hour=None):
         """
-        Reset all datacenters in the cluster.
+        Reset all datacenters in the cluster using a synchronized UTC start time.
 
-        This method ensures that each datacenter starts fresh for a new episode.
+        When init_day and init_hour are provided (e.g., from TaskSchedulingEnv.reset),
+        all datacenters start at that exact UTC timestamp. Otherwise, uses configured
+        init_day/init_hour (or randomizes if self.randomize_start is True).
         """
-        # for dc_name, dc in self.datacenters.items():
-            # print(f"Resetting {dc_name}...")
-            # dc.reset()  # Call reset on each SustainDC instance
-        # Set the random seed for reproducibility
         if seed is not None:
             np.random.seed(seed)
-            # print(f"Random seed set to {seed} for reproducibility.")
-        rng = np.random.default_rng(seed)
-        # Limit day to ±7 days around the initial value, wrapping around the year (0-364)
-        low_day = max(0, self.init_day - 7)
-        high_day = min(364, self.init_day + 7)
-        self.random_init_day = int(rng.integers(low_day, high_day + 1))  # +1 because high is exclusive
 
-        self.random_year = self.simulation_year
-        # You can keep full 0–23 hour range, or restrict it too if needed
-        self.random_init_hour = int(rng.integers(0, 24))
+        self.in_transit_tasks.clear()
+
+        self.random_year = int(init_year) if init_year is not None else self.simulation_year
+        if init_day is not None and init_hour is not None:
+            self.random_init_day = int(init_day)
+            self.random_init_hour = int(init_hour)
+        elif self.randomize_start:
+            rng = np.random.default_rng(seed)
+            low_day = max(0, self.init_day - 7)
+            high_day = min(364, self.init_day + 7)
+            self.random_init_day = int(rng.integers(low_day, high_day + 1))
+            self.random_init_hour = int(rng.integers(0, 24))
+        else:
+            self.random_init_day = int(self.init_day)
+            self.random_init_hour = int(self.init_hour)
 
         if self.shuffle_datacenter_order:
             items = list(self.datacenters.items())
             np.random.shuffle(items)
             self.datacenters = dict(items)
 
-
         for dc_name, dc in self.datacenters.items():
-            # print(f"Resetting {dc_name} with UTC start: Day {self.random_init_day}, Hour {self.random_init_hour}")
             dc.reset(init_year=self.random_year, init_day=self.random_init_day, init_hour=self.random_init_hour, seed=seed)
-            
-        
+
         # Reset stateful strategies
         for strategy_obj in self.strategy_map.values():
-            if isinstance(strategy_obj, BaseRBCStrategy): # Check if it's one of our classes
+            if isinstance(strategy_obj, BaseRBCStrategy):
                 strategy_obj.reset()
-        # print("All datacenters have been reset.")
+
+    def deliver_arrived_tasks(self, current_time, logger=None):
+        """Move any in-transit tasks whose arrival_time <= current_time into destination pending queues."""
+        remaining_in_transit = []
+        for arrival_time, task, dc_name in self.in_transit_tasks:
+            if arrival_time <= current_time:
+                self.datacenters[dc_name].pending_tasks.append(task)
+                if logger:
+                    logger.info(f"[{current_time}] Task {task.job_name} arrived at {dc_name}")
+            else:
+                remaining_in_transit.append((arrival_time, task, dc_name))
+        self.in_transit_tasks[:] = remaining_in_transit
+
+    def route_task(self, task, dest_dc_name, current_time, logger=None):
+        """
+        Unified routing and transmission-delay rule shared by both RL and RBC controllers.
+
+        - Local execution (origin_dc_id == dest_dc.dc_id) incurs 0s delay.
+        - Remote transfers with delay_s < 15 min (900s) arrive within the current step and enter pending_tasks immediately.
+        - Remote transfers with delay_s >= 900s enter in_transit_tasks and are delivered on a subsequent step.
+        """
+        dest_dc = self.datacenters[dest_dc_name]
+        task.dest_dc = dest_dc
+        task.dest_dc_id = dest_dc.dc_id
+
+        if task.origin_dc_id == dest_dc.dc_id:
+            delay_s = 0.0
+        else:
+            origin_loc = self.get_dc_location(task.origin_dc_id)
+            delay_s = get_transmission_delay(origin_loc, dest_dc.location, self.cloud_provider, task.bandwidth_gb)
+
+        task.transmission_delay_s = delay_s
+        if delay_s < self.step_duration_s:
+            dest_dc.pending_tasks.append(task)
+        else:
+            arrival_ts = current_time + pd.Timedelta(seconds=delay_s)
+            self.in_transit_tasks.append((arrival_ts, task, dest_dc_name))
+            if logger:
+                logger.info(
+                    f"[{current_time}] Task {task.job_name} in transit to {dest_dc_name} "
+                    f"(delay={delay_s:.1f}s, arrival={arrival_ts})."
+                )
+        return delay_s
 
 
     def get_tasks_for_timestep(self, current_time):
@@ -174,10 +230,21 @@ class DatacenterClusterManager:
         elif self.strategy in self.strategy_map:
             assigned_dc_id = self.strategy_map[self.strategy](task, self.datacenters, logger)
             assigned_dc = next((dc for dc in self.datacenters.values() if dc.dc_id == assigned_dc_id), None)
+            if assigned_dc is None:
+                # Fallback to origin DC pending queue instead of crashing or dropping the task when all DCs are busy
+                fallback_dc = next(
+                    (dc for dc in self.datacenters.values() if dc.dc_id == task.origin_dc_id),
+                    next(iter(self.datacenters.values())),
+                )
+                if logger:
+                    logger.warning(
+                        f"[{current_time}] Strategy '{self.strategy}' found no immediately schedulable DC for "
+                        f"Task {task.job_name}; queueing at fallback DC{fallback_dc.dc_id}."
+                    )
+                assigned_dc = fallback_dc
+                assigned_dc_id = fallback_dc.dc_id
             task.dest_dc = assigned_dc
             task.dest_dc_id = assigned_dc.dc_id
-            if not assigned_dc:
-                logger.warning(f"[{current_time}] Warning! Task {task.job_name} could not be assigned and remains in queue.")
             return assigned_dc_id
         else:
             raise ValueError(f"Unknown strategy: {self.strategy}")
@@ -203,9 +270,10 @@ class DatacenterClusterManager:
         if logger:
             logger.info(f"===== TIMESTEP {current_time} =====")
 
-        # STEP 1. Update simulation clock for all datacenters
+        # STEP 1. Update simulation clock for all datacenters and deliver arrived in-transit tasks
         for dc in self.datacenters.values():
             dc._update_current_time_task(current_time)
+        self.deliver_arrived_tasks(current_time, logger)
 
         # Initialize the results dictionary
         results = {
@@ -223,7 +291,7 @@ class DatacenterClusterManager:
             if logger:
                 logger.info(f"[{current_time}] New tasks fetched: {len(tasks)}")
 
-            # STEP 2.2: Assign tasks to datacenters using rule-based strategy
+            # STEP 2.2: Assign tasks to datacenters using rule-based strategy & unified delay rule
             dc_id_to_name = {dc.dc_id: name for name, dc in self.datacenters.items()}
 
             for task in tasks:
@@ -233,13 +301,11 @@ class DatacenterClusterManager:
                     if dc_name is None: # Safety check
                         if logger: logger.error(f"Could not find dc_name for assigned_dc_id {assigned_dc_id}")
                         continue # Skip this task if mapping fails
-                    self.datacenters[dc_name].pending_tasks.append(task)
-                    task.dest_dc_id = assigned_dc_id
-                    task.dest_dc = self.datacenters[dc_name]
+                    delay_s = self.route_task(task, dc_name, current_time, logger)
                     results["task_distribution"][dc_name].append(task)
 
                     if logger:
-                        logger.info(f"[{current_time}] Task {task.job_name} assigned -> {dc_name} (ID: {assigned_dc_id}) via RBC")
+                        logger.info(f"[{current_time}] Task {task.job_name} assigned -> {dc_name} (ID: {assigned_dc_id}, delay={delay_s:.1f}s) via RBC")
         else:
             # Manual RL mode: tasks have already been enqueued
             if logger:
@@ -277,6 +343,7 @@ class DatacenterClusterManager:
         transmission_cost_total = 0.0
         transmission_energy_total = 0.0
         transmission_emissions_total = 0.0
+        dc_id_to_name = {dc.dc_id: name for name, dc in self.datacenters.items()}
 
         for dc_name, dc in self.datacenters.items():
             dc_info = results["datacenter_infos"][dc_name]
@@ -291,27 +358,29 @@ class DatacenterClusterManager:
 
                 if origin_region and dest_region:
                     try:
-                        cost_per_gb = self.transmission_matrix.loc[origin_region, dest_region]
-                        transmission_cost = cost_per_gb * task.bandwidth_gb
-                        transmission_cost_total += transmission_cost
-                        
-                        # === Compute transmission energy and emissions (Simpler model) ===
-                        kwh_per_gb = 0.06  # fixed intensity (KWh/GB) Extracted from https://onlinelibrary.wiley.com/doi/10.1111/jiec.12630
-                        energy_kwh_transmision = task.bandwidth_gb * kwh_per_gb
-                        task.origin_dc = next(dc for dc in self.datacenters.values() if dc.dc_id == task.origin_dc_id)
-                        ci_origin = task.origin_dc.ci_manager.get_current_ci(norm=False) / 1000  # in kgCO2/kWh
+                        origin_dc_name = dc_id_to_name[task.origin_dc_id]
+                        task.origin_dc = self.datacenters[origin_dc_name]
 
-                        # If there is no transmision (origin datacenter is the same as destination)
                         if task.origin_dc_id == task.dest_dc_id:
+                            cost_per_gb = 0.0
+                            transmission_cost = 0.0
                             energy_kwh_transmision = 0.0
                             ci_origin = 0.0
-                        
+                        else:
+                            cost_per_gb = self.transmission_matrix.loc[origin_region, dest_region]
+                            transmission_cost = cost_per_gb * task.bandwidth_gb
+                            kwh_per_gb = 0.06  # fixed intensity (kWh/GB)
+                            energy_kwh_transmision = task.bandwidth_gb * kwh_per_gb
+                            # Use step t's logged CI (dc.step already advanced ci_manager to t+1)
+                            ci_origin = results["datacenter_infos"][origin_dc_name]["__common__"]["ci"] / 1000.0  # kgCO2/kWh
+
+                        transmission_cost_total += transmission_cost
                         transmission_emissions = energy_kwh_transmision * ci_origin
                         transmission_energy_total += energy_kwh_transmision
                         transmission_emissions_total += transmission_emissions
                             
                         if logger:
-                            origin_dc = task.origin_dc  # already assigned above
+                            origin_dc = task.origin_dc
                             logger.info(
                                 f"[{current_time}] Task '{task.job_name}' | "
                                 f"From {origin_dc.location} (ID={task.origin_dc_id}, Region={origin_region}) → "
@@ -340,6 +409,10 @@ class DatacenterClusterManager:
         results["transmission_cost_total_usd"] = transmission_cost_total
         results["transmission_energy_total_kwh"] = transmission_energy_total
         results["transmission_emissions_total_kg"] = transmission_emissions_total
+        results["scheduled_tasks"] = sum(
+            dc_info["__common__"].get("tasks_assigned", 0)
+            for dc_info in results["datacenter_infos"].values()
+        )
 
 
         # FINAL STEP. Return aggregated results from all datacenters

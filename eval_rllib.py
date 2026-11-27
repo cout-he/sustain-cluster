@@ -48,6 +48,8 @@ def env_creator(env_config_rllib):
         print("WARNING: 'single_action_mode' is not true in sim_config.yaml. This RLlib script expects it for simplicity.")
         # sim_cfg["single_action_mode"] = True # Optionally force it
 
+    sim_cfg["randomize_start"] = False
+    sim_cfg["weather_noise"] = False
     start = pd.Timestamp(datetime.datetime(sim_cfg["year"], sim_cfg["month"], sim_cfg["init_day"],
                                            sim_cfg["init_hour"], 0, tzinfo=datetime.timezone.utc))
     end = start + datetime.timedelta(days=sim_cfg["duration_days"])
@@ -55,13 +57,15 @@ def env_creator(env_config_rllib):
     cluster = DatacenterClusterManager(
         config_list=dc_cfg,
         simulation_year=sim_cfg["year"],
-        init_day=int(sim_cfg["month"] * 30.5 + sim_cfg["init_day"]),
+        init_day=start.dayofyear - 1,
         init_hour=sim_cfg["init_hour"],
         strategy="manual_rl", # Must be manual_rl for agent control
         tasks_file_path=sim_cfg["workload_path"],
-        shuffle_datacenter_order=sim_cfg.get("shuffle_datacenters", True),
+        shuffle_datacenter_order=False,
         cloud_provider=sim_cfg["cloud_provider"],
-        logger=None # RLlib workers usually handle their own logging
+        logger=None, # RLlib workers usually handle their own logging
+        randomize_start=False,
+        weather_noise=False,
     )
 
     reward_fn_instance = CompositeReward(

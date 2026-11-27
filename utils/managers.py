@@ -192,6 +192,14 @@ class Time_Manager():
         # Return current day, hour, time features, and done flag
         return self.day, self.hour, sc_obs(self.hour, self.day), done
 
+    def get_current_state(self):
+        """Return current day, hour, time features, and done flag without advancing."""
+        done = False
+        if self.max_episode_timesteps is not None:
+            if self.episode_step_counter >= self.max_episode_timesteps:
+                done = True
+        return self.day, self.hour, sc_obs(self.hour, self.day), done
+
 
 # Class to manage carbon intensity data
 class CI_Manager():
@@ -243,10 +251,7 @@ class CI_Manager():
 
         df = pd.read_csv(filename)
         df["Datetime (UTC)"] = pd.to_datetime(df["Datetime (UTC)"])
-        df.set_index("Datetime (UTC)", inplace=True)
-
-        if timezone_shift != 0:
-            df.index = df.index + pd.Timedelta(hours=timezone_shift)
+        df = df.sort_values("Datetime (UTC)").reset_index(drop=True)
 
         if "Carbon Intensity gCO₂eq/kWh (direct)" not in df.columns:
             raise ValueError("Expected column missing: 'Carbon Intensity gCO₂eq/kWh (direct)'")
@@ -258,10 +263,13 @@ class CI_Manager():
         self.coherent_noise = CoherentNoise(base=0, weight=weight, desired_std_dev=desired_std_dev)
 
     def _interpolate(self):
-        x = range(len(self.carbon_data))
-        x_interp = np.linspace(0, len(self.carbon_data), len(self.carbon_data) * self.timestep_per_hour)
-        smooth = np.interp(x_interp, x, self.carbon_data)
-        self.carbon_smooth = np.roll(smooth, -1 * self.timezone_shift * self.timestep_per_hour)
+        # Exact 15-minute UTC grid: index h*4 + q corresponds to hour h + 0.25*q
+        n = len(self.carbon_data)
+        x = np.arange(n + 1)
+        fp = np.append(self.carbon_data, self.carbon_data[0])
+        x_interp = np.arange(n * self.timestep_per_hour) / float(self.timestep_per_hour)
+        smooth = np.interp(x_interp, x, fp)
+        self.carbon_smooth = smooth
         self.original_data = self.carbon_smooth.copy()
 
     def reset(self, init_day=None, init_hour=None, seed=None):
@@ -271,26 +279,36 @@ class CI_Manager():
         
         day = init_day if init_day is not None else self.init_day
         hour = init_hour if init_hour is not None else 0
-        self.time_step = day * self.time_steps_day + hour * self.timestep_per_hour
+        self.time_step = (day * self.time_steps_day + hour * self.timestep_per_hour) % len(self.original_data)
 
         self.carbon_smooth = self.original_data
-        max_30d = np.max(self.carbon_smooth[self.time_step:self.time_step + 30 * self.time_steps_day])
-        min_30d = np.min(self.carbon_smooth[self.time_step:self.time_step + 30 * self.time_steps_day])
+        window = np.take(
+            self.carbon_smooth,
+            np.arange(self.time_step, self.time_step + 30 * self.time_steps_day),
+            mode="wrap",
+        )
+        max_30d = np.max(window)
+        min_30d = np.min(window)
         self.norm_carbon = (self.carbon_smooth - min_30d) / (max_30d - min_30d + 1e-8)
 
         return self._get_state()
 
     def step(self):
-        self.time_step += 1
-        if self.time_step >= len(self.carbon_smooth):
-            self.time_step = self.init_day * self.time_steps_day
+        self.time_step = (self.time_step + 1) % len(self.carbon_smooth)
         return self._get_state()
 
     def _get_state(self):
         c = self.carbon_smooth[self.time_step]
         norm = self.norm_carbon[self.time_step]
-        forecast = self.norm_carbon[self.time_step + 1:self.time_step + 1 + self.future_steps]
+        forecast = np.take(
+            self.norm_carbon,
+            np.arange(self.time_step + 1, self.time_step + 1 + self.future_steps),
+            mode="wrap",
+        )
         return norm, forecast, c
+
+    def get_current_state(self):
+        return self._get_state()
 
     def get_current_ci(self, norm=True):
         if norm:
@@ -335,7 +353,7 @@ def load_weather_data(weather_file):
 # Class to manage weather data
 
 class Weather_Manager():
-    def __init__(self, location='US-NY-NYIS', simulation_year=2023, init_day=0, weight=0.02, desired_std_dev=0.75, timezone_shift=0, elevation=27.0, debug=False):
+    def __init__(self, location='US-NY-NYIS', simulation_year=2023, init_day=0, weight=0.02, desired_std_dev=0.75, timezone_shift=0, elevation=27.0, debug=False, add_noise=False, roll_days_max=0):
         self.location = location
         self.simulation_year = simulation_year
         self.init_day = init_day
@@ -344,6 +362,8 @@ class Weather_Manager():
         self.timezone_shift = timezone_shift
         self.elevation = elevation
         self.debug = debug
+        self.add_noise = add_noise
+        self.roll_days_max = roll_days_max
 
         self.timestep_per_hour = 4
         self.time_steps_day = self.timestep_per_hour * 24
@@ -372,31 +392,45 @@ class Weather_Manager():
         self.original_wb_data = self.wet_bulb_data.copy()
 
     def _load_weather_data(self, file_path):
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             raw = json.load(f)
+
+        # Open-Meteo JSON hourly timestamps are stored in the file's local timezone
+        # indicated by utc_offset_seconds. Roll hourly series by -offset_hours so that
+        # index h corresponds to UTC hour h (reading local hour h + offset_hours).
+        utc_offset_seconds = raw.get("utc_offset_seconds", 0)
+        offset_hours = int(round(utc_offset_seconds / 3600.0))
+        self.file_utc_offset_hours = offset_hours
+
+        temp = np.roll(np.asarray(raw["hourly"]["temperature_2m"], dtype=float), -offset_hours)
+        rh = np.roll(np.asarray(raw["hourly"]["relative_humidity_2m"], dtype=float), -offset_hours)
+        cc = np.roll(np.asarray(raw["hourly"]["cloudcover"], dtype=float), -offset_hours)
+        ws = np.roll(np.asarray(raw["hourly"]["windspeed_10m"], dtype=float), -offset_hours)
 
         df = pd.DataFrame({
             "time": pd.to_datetime(raw["hourly"]["time"]),
-            "temperature_2m": raw["hourly"]["temperature_2m"],
-            "relative_humidity_2m": raw["hourly"]["relative_humidity_2m"],
-            "cloudcover": raw["hourly"]["cloudcover"],
-            "windspeed_10m": raw["hourly"]["windspeed_10m"],
+            "temperature_2m": temp,
+            "relative_humidity_2m": rh,
+            "cloudcover": cc,
+            "windspeed_10m": ws,
         })
-
-        # Apply timezone shift (shift in hours)
-        df["time"] = df["time"] + pd.Timedelta(hours=self.timezone_shift)
-        df = df.sort_values("time").reset_index(drop=True)
 
         return df
 
     def _interpolate_weather_data(self):
-        x = np.arange(len(self.weather_df))
-        new_x = np.linspace(0, len(x), len(x) * self.timestep_per_hour)
+        # Exact 15-minute UTC grid: index h*4 + q corresponds to hour h + 0.25*q
+        n = len(self.weather_df)
+        x = np.arange(n + 1)
+        new_x = np.arange(n * self.timestep_per_hour) / float(self.timestep_per_hour)
 
-        self.temperature_data = np.interp(new_x, x, self.weather_df["temperature_2m"])
-        self.humidity_data = np.interp(new_x, x, self.weather_df["relative_humidity_2m"])
-        self.cloudcover_data = np.interp(new_x, x, self.weather_df["cloudcover"])
-        self.windspeed_data = np.interp(new_x, x, self.weather_df["windspeed_10m"])
+        def _interp_cyclic(values):
+            arr = np.asarray(values, dtype=float)
+            return np.interp(new_x, x, np.append(arr, arr[0]))
+
+        self.temperature_data = _interp_cyclic(self.weather_df["temperature_2m"])
+        self.humidity_data = _interp_cyclic(self.weather_df["relative_humidity_2m"])
+        self.cloudcover_data = _interp_cyclic(self.weather_df["cloudcover"])
+        self.windspeed_data = _interp_cyclic(self.weather_df["windspeed_10m"])
 
         # Wet bulb estimation (placeholder): here you can use psychrolib if needed
         self.wet_bulb_data = self.temperature_data * 0.9  # Placeholder
@@ -408,55 +442,72 @@ class Weather_Manager():
         self.norm_wet_bulb_data = normalize(self.wet_bulb_data, self.min_wb_temp, self.max_wb_temp)
 
     # Function to reset the time step and return the weather at the first time step
-    def reset(self, init_day=None, init_hour=None, seed=None):
-        """Reset Weather_Manager to a specific initial day and hour.
+    def reset(self, init_day=None, init_hour=None, seed=None, add_noise=None, roll_days_max=None):
+        """Reset Weather_Manager to a specific initial UTC day and hour.
 
         Args:
-            init_day (int, optional): Day to start from. If None, defaults to the initial day set during initialization.
-            init_hour (int, optional): Hour to start from. If None, defaults to 0.
+            init_day (int, optional): UTC day of year (0-indexed) to start from.
+            init_hour (int, optional): UTC hour (0-23) to start from.
+            seed (int, optional): Random seed (used only when add_noise or roll_days_max > 0).
+            add_noise (bool, optional): Override self.add_noise for this episode.
+            roll_days_max (int, optional): Override self.roll_days_max for this episode.
 
         Returns:
-            tuple: Temperature at current step, normalized temperature at current step, wet bulb temperature at current step, normalized wet bulb temperature at current step.
+            tuple: Temperature, normalized temperature, wet bulb temperature, normalized wet bulb temperature.
         """
+        day = init_day if init_day is not None else self.init_day
+        hour = init_hour if init_hour is not None else 0
+        self.time_step = (day * self.time_steps_day + hour * self.timestep_per_hour) % len(self.original_temp_data)
 
-        self.time_step = (init_day if init_day is not None else self.init_day) * self.time_steps_day + (init_hour if init_hour is not None else 0) * self.timestep_per_hour
-        
+        use_noise = self.add_noise if add_noise is None else add_noise
+        max_roll = self.roll_days_max if roll_days_max is None else roll_days_max
+
         if not self.debug:
-            # Add noise to the temperature data using the CoherentNoise
-            rng = np.random.default_rng(seed)
-            self.coherent_noise.seed(seed)
-            coh_noise = self.coherent_noise.generate(len(self.original_temp_data))
-            # print(f'TODO: check the generated coherent noise: {coh_noise[:3]} and the original temperature data: {self.original_temp_data[:3]} and the wet bulb data: {self.original_wb_data[:3]}' )
-            self.temperature_data = self.original_temp_data + coh_noise
-            self.wet_bulb_data = self.original_wb_data + coh_noise
-            
-            num_roll_days = rng.integers(0, 14) # Random roll the temperature some days.
-            self.temperature_data =  np.roll(self.temperature_data, num_roll_days*self.timestep_per_hour*24)
-            self.wet_bulb_data =  np.roll(self.wet_bulb_data, num_roll_days*self.timestep_per_hour*24)
+            self.temperature_data = self.original_temp_data.copy()
+            self.wet_bulb_data = self.original_wb_data.copy()
+
+            if use_noise:
+                self.coherent_noise.seed(seed)
+                coh_noise = self.coherent_noise.generate(len(self.original_temp_data))
+                self.temperature_data = self.temperature_data + coh_noise
+                self.wet_bulb_data = self.wet_bulb_data + coh_noise
+
+            if max_roll and max_roll > 0:
+                rng = np.random.default_rng(seed)
+                num_roll_days = int(rng.integers(0, max_roll))
+                self.temperature_data = np.roll(self.temperature_data, num_roll_days * self.time_steps_day)
+                self.wet_bulb_data = np.roll(self.wet_bulb_data, num_roll_days * self.time_steps_day)
 
             self.temperature_data = np.clip(self.temperature_data, self.min_temp, self.max_temp)
-            max_30_days = np.max(self.temperature_data[self.time_step:30*self.time_steps_day + self.time_step])
-            min_30_days = np.min(self.temperature_data[self.time_step:30*self.time_steps_day + self.time_step])
-            self.norm_temp_data = (self.temperature_data - min_30_days) / (max_30_days - min_30_days)
-            
+            temp_window = np.take(
+                self.temperature_data,
+                np.arange(self.time_step, self.time_step + 30 * self.time_steps_day),
+                mode="wrap",
+            )
+            max_30_days = np.max(temp_window)
+            min_30_days = np.min(temp_window)
+            self.norm_temp_data = (self.temperature_data - min_30_days) / (max_30_days - min_30_days + 1e-8)
+
             self.wet_bulb_data = np.clip(self.wet_bulb_data, self.min_wb_temp, self.max_wb_temp)
-            max_30_days = np.max(self.wet_bulb_data[self.time_step:30*self.time_steps_day + self.time_step])
-            min_30_days = np.min(self.wet_bulb_data[self.time_step:30*self.time_steps_day + self.time_step])
             self.norm_wet_bulb_data = self.wet_bulb_data
-            
         else:
             # Use a fixed temperature for debugging and wet bulb temperature
-            self.temperature_data = np.ones_like(self.temperature_data) * 30
-            self.norm_temp_data = np.ones_like(self.norm_temp_data) * 0.5
-            self.wet_bulb_data = np.ones_like(self.wet_bulb_data) * 25
-            
+            self.temperature_data = np.ones_like(self.original_temp_data) * 30
+            self.norm_temp_data = np.ones_like(self.original_temp_data) * 0.5
+            self.wet_bulb_data = np.ones_like(self.original_wb_data) * 25
+            self.norm_wet_bulb_data = self.wet_bulb_data
+
+        n = len(self.temperature_data)
         self._current_temp = self.temperature_data[self.time_step]
-        self._next_temp = self.temperature_data[self.time_step + 1]
+        self._next_temp = self.temperature_data[(self.time_step + 1) % n]
         self._current_norm_temp = self.norm_temp_data[self.time_step]
-        self._next_norm_temp = self.norm_temp_data[self.time_step + 1]
+        self._next_norm_temp = self.norm_temp_data[(self.time_step + 1) % n]
         self._current_wet_bulb = self.wet_bulb_data[self.time_step]
         self._current_norm_wet_bulb = self.norm_wet_bulb_data[self.time_step]
-        
+
+        return self._current_temp, self._current_norm_temp, self._current_wet_bulb, self._current_norm_wet_bulb
+
+    def get_current_state(self):
         return self._current_temp, self._current_norm_temp, self._current_wet_bulb, self._current_norm_wet_bulb
 
     # Function to advance the time step and return the weather at the new time step
@@ -464,23 +515,18 @@ class Weather_Manager():
         """Step on the Weather_Manager
 
         Returns:
-            float: Temperature a current step
-            float: Normalized temperature a current step
+            tuple: Current temperature, normalized temperature, wet bulb temperature, normalized wet bulb temperature.
         """
-                
-        self.time_step += 1
-        
-        # If it tries to read further, restart from the initial index
-        if self.time_step >= len(self.temperature_data):
-            self.time_step = self.init_day*self.time_steps_day
-            
+        n = len(self.temperature_data)
+        self.time_step = (self.time_step + 1) % n
+
         self._current_temp = self.temperature_data[self.time_step]
-        self._next_temp = self.temperature_data[self.time_step + 1]
+        self._next_temp = self.temperature_data[(self.time_step + 1) % n]
         self._current_norm_temp = self.norm_temp_data[self.time_step]
-        self._next_norm_temp = self.norm_temp_data[self.time_step + 1]
+        self._next_norm_temp = self.norm_temp_data[(self.time_step + 1) % n]
         self._current_wet_bulb = self.wet_bulb_data[self.time_step]
         self._current_norm_wet_bulb = self.norm_wet_bulb_data[self.time_step]
-            
+
         return self._current_temp, self._current_norm_temp, self._current_wet_bulb, self._current_norm_wet_bulb
     
     def get_current_temperature(self):
@@ -520,7 +566,7 @@ class ElectricityPrice_Manager:
 
         # Convert UTC timestamp to datetime and sort to ensure order
         df["Datetime (UTC)"] = pd.to_datetime(df["Datetime (UTC)"])
-        # df = df.sort_values("Datetime (UTC)")
+        df = df.sort_values("Datetime (UTC)").reset_index(drop=True)
 
         # Store as numpy array of prices
         self.original_prices = df["Price (USD/MWh)"].values
@@ -540,15 +586,17 @@ class ElectricityPrice_Manager:
 
     def _interpolate_prices(self):
         self.timestep_per_hour = 4  # 15 min steps
-        x = np.arange(len(self.original_prices))
-        new_x = np.linspace(0, len(x) - 1, len(x) * self.timestep_per_hour)
-        self.prices = np.interp(new_x, x, self.original_prices)
+        n = len(self.original_prices)
+        x = np.arange(n + 1)
+        fp = np.append(self.original_prices, self.original_prices[0])
+        new_x = np.arange(n * self.timestep_per_hour) / float(self.timestep_per_hour)
+        self.prices = np.interp(new_x, x, fp)
 
     def reset(self, init_day, init_hour, seed=None):
         if seed is not None:
             np.random.seed(seed)
             
-        self.index = init_day * 24 * self.timestep_per_hour + init_hour * self.timestep_per_hour
+        self.index = (init_day * 24 * self.timestep_per_hour + init_hour * self.timestep_per_hour) % len(self.prices)
         return self.get_current_price()
 
     def get_current_price(self):

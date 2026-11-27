@@ -11,6 +11,10 @@ def test_environment_runs():
     env = make_env(sim_path, dc_path, reward_path, writer=None)
     obs, _ = env.reset(seed=123)
 
-    assert isinstance(obs, list)
-    if len(obs) > 0:
-        assert isinstance(obs[0], list) or isinstance(obs[0], float) or isinstance(obs[0], np.ndarray)
+    if env.single_action_mode:
+        assert isinstance(obs, np.ndarray)
+        assert obs.shape == env.observation_space.shape
+    else:
+        assert isinstance(obs, list)
+        if len(obs) > 0:
+            assert isinstance(obs[0], list) or isinstance(obs[0], float) or isinstance(obs[0], np.ndarray)

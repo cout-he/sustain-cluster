@@ -74,13 +74,15 @@ def make_env(sim_cfg_path, dc_cfg_path, reward_cfg_path, writer=None, logger=Non
     cluster = DatacenterClusterManager(
         config_list=dc_cfg,
         simulation_year=sim_cfg["year"],
-        init_day=int(sim_cfg["month"] * 30.5),
+        init_day=start.dayofyear - 1,
         init_hour=sim_cfg["init_hour"],
         strategy=sim_cfg["strategy"],
         tasks_file_path=sim_cfg["workload_path"],
-        shuffle_datacenter_order=sim_cfg["shuffle_datacenters"],
+        shuffle_datacenter_order=sim_cfg.get("shuffle_datacenters", False),
         cloud_provider=sim_cfg["cloud_provider"],
-        logger=logger
+        logger=logger,
+        randomize_start=sim_cfg.get("randomize_start", False),
+        weather_noise=sim_cfg.get("weather_noise", False),
     )
 
     reward_fn = CompositeReward(
@@ -94,7 +96,8 @@ def make_env(sim_cfg_path, dc_cfg_path, reward_cfg_path, writer=None, logger=Non
         start_time=start,
         end_time=end,
         reward_fn=reward_fn,
-        writer=writer if sim_cfg.get("use_tensorboard", False) else None
+        writer=writer if sim_cfg.get("use_tensorboard", False) else None,
+        sim_config=sim_cfg,
     )
 
 

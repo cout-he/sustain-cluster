@@ -55,6 +55,16 @@ timezone_mapping = {
     "ZA": "Africa/Johannesburg",
 }
 
+# Source timestamp timezone overrides for regions whose processed CSV timestamps
+# are NOT in the display IANA local timezone (e.g., CAISO OASIS INTERVALSTARTTIME_GMT
+# is already UTC even without a "+00:00" suffix; AEMO NEM SETTLEMENTDATE is fixed AEST UTC+10
+# year-round without DST).
+source_timezone_overrides = {
+    "US-CAL-CISO": "UTC",
+    "AU-NSW": "Etc/GMT-10",
+    "AU-VIC": "Etc/GMT-10",
+}
+
 # === Detect region folders ===
 regions = sorted([f.name for f in processed_dir.iterdir() if f.is_dir()])
 
@@ -88,13 +98,14 @@ for region in tqdm(regions, desc="Standardizing regions"):
 
         # --- Datetime parsing ---
         has_tz_offset = df["Datetime"].astype(str).str.contains(r"[+-]\d{2}:\d{2}").any()
-        if has_tz_offset:
+        src_tz = source_timezone_overrides.get(region, tz)
+        if has_tz_offset or src_tz == "UTC":
             df["Datetime"] = pd.to_datetime(df["Datetime"], errors="coerce", utc=True)
         else:
             df["Datetime"] = pd.to_datetime(df["Datetime"], errors="coerce")
             try:
                 df["Datetime"] = df["Datetime"].dt.tz_localize(
-                    pytz.timezone(tz), nonexistent='shift_forward', ambiguous='NaT'
+                    pytz.timezone(src_tz), nonexistent='shift_forward', ambiguous='NaT'
                 )
             except Exception as e:
                 print(f"[!] Error localizing timezone in {file}: {e}")

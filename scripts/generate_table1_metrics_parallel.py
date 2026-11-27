@@ -131,16 +131,22 @@ def make_eval_env(strategy, base_sim_config, base_dc_config, base_reward_config,
     dc_cfg = copy.deepcopy(base_dc_config)
     reward_cfg = copy.deepcopy(base_reward_config)
 
+    if eval_mode:
+        sim_cfg["randomize_start"] = False
+        sim_cfg["weather_noise"] = False
+
     cluster = DatacenterClusterManager(
         config_list=dc_cfg,
         simulation_year=sim_cfg["year"],
-        init_day=int(sim_cfg["month"] * 30.5), # Consider if start day should also use seed?
+        init_day=start.dayofyear - 1,
         init_hour=sim_cfg["init_hour"],
         strategy=sim_cfg["strategy"],
         tasks_file_path=sim_cfg["workload_path"],
-        shuffle_datacenter_order=not eval_mode, # No shuffle during evaluation
+        shuffle_datacenter_order=False if eval_mode else sim_cfg.get("shuffle_datacenters", False),
         cloud_provider=sim_cfg["cloud_provider"],
-        logger=logger # Use the shared logger
+        logger=logger, # Use the shared logger
+        randomize_start=False if eval_mode else sim_cfg.get("randomize_start", False),
+        weather_noise=False if eval_mode else sim_cfg.get("weather_noise", False),
     )
 
     # Use the default multi-objective reward for Table 1 comparisons

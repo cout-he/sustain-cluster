@@ -65,12 +65,12 @@ def process_region(region_code):
         df["Hour"] = df["Datetime"].dt.floor("H")
         df["Price"] = df["RRP"]
 
-        # Compute hourly average price
+        # Compute hourly average price (AEMO RRP is in AUD/MWh, SETTLEMENTDATE is AEST UTC+10)
         hourly_avg = (
             df.groupby("Hour")["Price"]
             .mean()
             .reset_index()
-            .rename(columns={"Hour": "Datetime", "Price": "Price (USD/MWh)"})
+            .rename(columns={"Hour": "Datetime", "Price": "Price (AUD/MWh)"})
         )
 
         if year not in yearly_data:
