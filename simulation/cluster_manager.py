@@ -28,7 +28,8 @@ class DatacenterClusterManager:
     """
     def __init__(self, config_list, simulation_year, init_day, init_hour, strategy="priority_order", 
                  tasks_file_path=None, shuffle_datacenter_order=False, cloud_provider="gcp", logger=None,
-                 randomize_start=False, weather_noise=False, weather_roll_days_max=0):
+                 randomize_start=False, weather_noise=False, weather_roll_days_max=0,
+                 workload_scale=1, task_scale=5):
         """
         Initializes multiple datacenters using SustainDC and loads tasks.
 
@@ -76,6 +77,8 @@ class DatacenterClusterManager:
         self.randomize_start = randomize_start
         self.step_duration_s = 15 * 60.0
         self.in_transit_tasks = []
+        self.workload_scale = max(1, int(workload_scale))
+        self.task_scale = max(1, int(task_scale))
         
         self.cloud_provider = cloud_provider
         self.transmission_matrix = load_transmission_matrix(cloud_provider)
@@ -211,11 +214,11 @@ class DatacenterClusterManager:
             row = tasks_for_time.iloc[0]
             tasks_list = extract_tasks_from_row(
                 row,
-                scale=1,
+                scale=self.workload_scale,
                 datacenter_configs=self.get_config_list(),
                 current_time_utc=current_time,
                 logger=logger,  # pass logger for debug
-                task_scale=5,  # Pass the task scale factor
+                task_scale=self.task_scale,  # Pass the task scale factor
                 group_size=1 # Pass the grouping factor
             )
 

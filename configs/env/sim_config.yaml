@@ -7,6 +7,7 @@ simulation:
   timestep_minutes: 15
 
   workload_path: "data/workload/alibaba_2020_dataset/result_df_full_year_2020.pkl"
+  workload_scale: 1
   cloud_provider: "aws"
   shuffle_datacenters: false
   randomize_start: false
