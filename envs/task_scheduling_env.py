@@ -410,6 +410,7 @@ class TaskSchedulingEnv(gym.Env):
             "total_energy_cost_usd_this_step": dc_energy_cost_usd + tx_cost_usd,
             "total_emissions_kg_this_step": dc_emissions_kg + tx_emissions_kg,
             "scheduled_tasks_this_step": processed_actions_count,
+            "task_distribution": results.get("task_distribution", {}),
             "datacenter_infos": results["datacenter_infos"],
         }
         return obs_next, reward, done, truncated, info

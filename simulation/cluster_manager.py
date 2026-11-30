@@ -4,7 +4,8 @@ import zipfile
 from collections import defaultdict
 from envs.sustaindc.sustaindc_env import SustainDC
 from utils.task_assignment_strategies import (DistributeMostAvailable, DistributeRandom, DistributePriorityOrder, DistributeLowestPrice, DistributeLeastPending, 
-                                                DistributeLowestCarbon, DistributeRoundRobin, DistributeLowestUtilization, BaseRBCStrategy, DistributeLocalOnly)
+                                                DistributeLowestCarbon, DistributeLowestCarbonReserved, DistributeLowestCarbonCapped,
+                                                DistributeRoundRobin, DistributeLowestUtilization, BaseRBCStrategy, DistributeLocalOnly)
 
 import numpy as np
 import pandas as pd
@@ -29,7 +30,7 @@ class DatacenterClusterManager:
     def __init__(self, config_list, simulation_year, init_day, init_hour, strategy="priority_order", 
                  tasks_file_path=None, shuffle_datacenter_order=False, cloud_provider="gcp", logger=None,
                  randomize_start=False, weather_noise=False, weather_roll_days_max=0,
-                 workload_scale=1, task_scale=5):
+                 workload_scale=1, task_scale=5, sla_multiplier=1.5):
         """
         Initializes multiple datacenters using SustainDC and loads tasks.
 
@@ -79,6 +80,7 @@ class DatacenterClusterManager:
         self.in_transit_tasks = []
         self.workload_scale = max(1, int(workload_scale))
         self.task_scale = max(1, int(task_scale))
+        self.sla_multiplier = float(sla_multiplier)
         
         self.cloud_provider = cloud_provider
         self.transmission_matrix = load_transmission_matrix(cloud_provider)
@@ -100,6 +102,9 @@ class DatacenterClusterManager:
                             "priority_order": DistributePriorityOrder(),
                             "least_pending": DistributeLeastPending(),
                             "lowest_carbon": DistributeLowestCarbon(),
+                            "lowest_carbon_reserved": DistributeLowestCarbonReserved(include_pending=False),
+                            "lowest_carbon_qreserved": DistributeLowestCarbonReserved(include_pending=True),
+                            "lowest_carbon_cap80": DistributeLowestCarbonCapped(util_cap=0.80),
                             "round_robin": DistributeRoundRobin(),
                             "lowest_price": DistributeLowestPrice(),
                             "lowest_utilization": DistributeLowestUtilization(),
@@ -151,6 +156,7 @@ class DatacenterClusterManager:
         remaining_in_transit = []
         for arrival_time, task, dc_name in self.in_transit_tasks:
             if arrival_time <= current_time:
+                task.queue_arrival_time = current_time
                 self.datacenters[dc_name].pending_tasks.append(task)
                 if logger:
                     logger.info(f"[{current_time}] Task {task.job_name} arrived at {dc_name}")
@@ -178,6 +184,7 @@ class DatacenterClusterManager:
 
         task.transmission_delay_s = delay_s
         if delay_s < self.step_duration_s:
+            task.queue_arrival_time = current_time
             dest_dc.pending_tasks.append(task)
         else:
             arrival_ts = current_time + pd.Timedelta(seconds=delay_s)
@@ -219,7 +226,8 @@ class DatacenterClusterManager:
                 current_time_utc=current_time,
                 logger=logger,  # pass logger for debug
                 task_scale=self.task_scale,  # Pass the task scale factor
-                group_size=1 # Pass the grouping factor
+                group_size=1, # Pass the grouping factor
+                sla_multiplier=self.sla_multiplier,
             )
 
         if logger:
@@ -296,6 +304,8 @@ class DatacenterClusterManager:
 
             # STEP 2.2: Assign tasks to datacenters using rule-based strategy & unified delay rule
             dc_id_to_name = {dc.dc_id: name for name, dc in self.datacenters.items()}
+            if self.strategy in self.strategy_map and hasattr(self.strategy_map[self.strategy], "begin_step"):
+                self.strategy_map[self.strategy].begin_step(self.datacenters)
 
             for task in tasks:
                 assigned_dc_id = self.distribute_workload(task, current_time, logger)

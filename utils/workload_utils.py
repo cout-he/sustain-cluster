@@ -48,7 +48,8 @@ def assign_task_origins(tasks, datacenter_configs, current_time_utc, logger=None
 def extract_tasks_from_row(row, scale=1, datacenter_configs=None,
                            current_time_utc=None, logger=None,
                            task_scale: int = 5, # <<<--- NEW PARAMETER
-                           group_size: int = 1): # <<<--- NEW PARAMETER
+                           group_size: int = 1, # <<<--- NEW PARAMETER
+                           sla_multiplier: float = 1.5):
     """
     Convert a row from task_df into a list of Task objects, scaling the number of tasks if needed.
 
@@ -82,7 +83,10 @@ def extract_tasks_from_row(row, scale=1, datacenter_configs=None,
         bandwidth_gb = float(task_data[8]) # Bandwidth isn't scaled by task_scale here
 
         # Create the original task object (will get origin assigned later)
-        task = Task(job_name, arrival_time, duration, cores_req, gpu_req, mem_req, bandwidth_gb)
+        task = Task(
+            job_name, arrival_time, duration, cores_req, gpu_req, mem_req,
+            bandwidth_gb, sla_multiplier=sla_multiplier
+        )
         individual_tasks.append(task)
 
         # Create scaled/augmented versions (if scale > 1)
@@ -94,7 +98,8 @@ def extract_tasks_from_row(row, scale=1, datacenter_configs=None,
             varied_bw = max(0.1, bandwidth_gb * np.random.uniform(0.8, 1.2))
             new_task = Task(
                 f"{job_name}_scaled_{i}", arrival_time, duration,
-                varied_cpu, varied_gpu, varied_mem, varied_bw
+                varied_cpu, varied_gpu, varied_mem, varied_bw,
+                sla_multiplier=sla_multiplier
             )
             individual_tasks.append(new_task)
 

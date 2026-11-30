@@ -54,6 +54,8 @@ class Task:
         # Timing properties: to be set upon scheduling by the global scheduler
         self.start_time: Optional[datetime] = None
         self.finish_time: Optional[datetime] = None
+        self.queue_arrival_time: Optional[datetime] = None
+        self.transmission_delay_s: float = 0.0
         
         # Compute the SLA deadline based on a fixed factor
         self.sla_multiplier = sla_multiplier

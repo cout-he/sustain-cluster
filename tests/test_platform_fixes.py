@@ -182,3 +182,71 @@ def test_price_dataset_alignment_and_cl_sic_timezone():
     actual_usd = float(au_std.loc[0, "Price (USD/MWh)"])
     assert np.isclose(actual_usd, expected_usd, atol=1e-4)
 
+
+def test_p1_same_step_overcommit_vs_reservation_and_sla_multiplier():
+    """Verify P1/P2/P4: unreserved LC overcommits within a step, reserved LC spills, timing & sla_multiplier work."""
+    # Construct a tight-capacity 5-DC cluster (1/5 capacity) on step 0 where multiple tasks arrive
+    sim_cfg = copy.deepcopy(load_yaml(os.path.join(REPO_ROOT, "configs/env/sim_config.yaml"))["simulation"])
+    dc_cfg = copy.deepcopy(load_yaml(os.path.join(REPO_ROOT, "configs/env/datacenters.yaml"))["datacenters"])
+    reward_cfg = copy.deepcopy(load_yaml(os.path.join(REPO_ROOT, "configs/env/reward_config.yaml"))["reward"])
+
+    # Shrink DC2 (lowest CI at 2023-08-01 05:00 UTC) so only a subset of step-0 tasks fit
+    for d in dc_cfg:
+        if d["dc_id"] == 2:
+            d["total_cores"] = 100
+            d["total_gpus"] = 5
+            d["total_mem"] = 200
+
+    start = pd.Timestamp(datetime.datetime(2023, 8, 1, 5, 0, tzinfo=datetime.timezone.utc))
+    end = start + datetime.timedelta(days=1)
+
+    def _run_one_step(strategy, sla_mult=2.5):
+        cfg_copy = copy.deepcopy(dc_cfg)
+        sc = copy.deepcopy(sim_cfg)
+        sc["strategy"] = strategy
+        sc["duration_days"] = 1
+        sc["shuffle_datacenters"] = False
+        sc["randomize_start"] = False
+        sc["weather_noise"] = False
+        cluster = DatacenterClusterManager(
+            config_list=cfg_copy,
+            simulation_year=2023,
+            init_day=start.dayofyear - 1,
+            init_hour=5,
+            strategy=strategy,
+            tasks_file_path=os.path.join(REPO_ROOT, sc["workload_path"]),
+            shuffle_datacenter_order=False,
+            cloud_provider=sc["cloud_provider"],
+            randomize_start=False,
+            weather_noise=False,
+            workload_scale=5,
+            sla_multiplier=sla_mult,
+        )
+        env = TaskSchedulingEnv(
+            cluster_manager=cluster,
+            start_time=start,
+            end_time=end,
+            reward_fn=CompositeReward(components=reward_cfg["components"], normalize=False),
+            sim_config=sc,
+        )
+        env.reset(seed=123)
+        _, _, _, _, info = env.step([])
+        return env, info
+
+    env_unres, info_unres = _run_one_step("lowest_carbon", sla_mult=2.5)
+    env_res, info_res = _run_one_step("lowest_carbon_reserved", sla_mult=2.5)
+
+    dc2_unres_routed = len(info_unres["task_distribution"].get("DC2", []))
+    dc2_res_routed = len(info_res["task_distribution"].get("DC2", []))
+    # Unreserved LC sends ALL fitting tasks to DC2 simultaneously, causing pending backlog;
+    # Reserved LC deducts virtual capacity and spills excess tasks to other DCs!
+    assert dc2_unres_routed > dc2_res_routed
+    assert info_unres["datacenter_infos"]["DC2"]["__common__"]["pending_tasks"] > info_res["datacenter_infos"]["DC2"]["__common__"]["pending_tasks"]
+
+    # Verify sla_multiplier=2.5 and queue_arrival_time were set
+    sample_tasks = [t for lst in info_res["task_distribution"].values() for t in lst]
+    assert len(sample_tasks) > 0
+    assert all(abs(t.sla_multiplier - 2.5) < 1e-9 for t in sample_tasks)
+    assert any(t.queue_arrival_time == start for t in sample_tasks)
+
+

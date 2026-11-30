@@ -27,6 +27,10 @@ class BaseRBCStrategy:
         """Resets any internal state of the strategy (optional)."""
         pass
 
+    def begin_step(self, datacenters: dict):
+        """Hook called once at the beginning of each timestep before routing arriving tasks."""
+        pass
+
 # --- Concrete Strategy Implementations ---
 
 class DistributeMostAvailable(BaseRBCStrategy):
@@ -204,6 +208,119 @@ class DistributeLowestCarbon(BaseRBCStrategy):
 
         if logger:
             logger.info(f"LowestCarbon choice for task {task.job_name}: DC{best_dc.dc_id} (CI: {best_ci:.2f} gCO2/kWh)")
+        return best_dc.dc_id
+
+
+class DistributeLowestCarbonReserved(BaseRBCStrategy):
+    """
+    Reservation-aware Lowest Carbon strategy.
+
+    Unlike `DistributeLowestCarbon`, which evaluates every arriving task in the
+    same 15-min slot against the stale pre-step `available_*` snapshot, this
+    strategy maintains per-step virtual capacity reservations so concurrent
+    tasks within the same timestep cannot over-commit a single clean DC.
+    """
+    def __init__(self, include_pending: bool = False):
+        super().__init__()
+        self.include_pending = include_pending
+        self._reserved = {}  # dc_id -> [cores, gpus, mem]
+
+    def reset(self):
+        self._reserved.clear()
+
+    def begin_step(self, datacenters: dict):
+        self._reserved = {}
+        for dc in datacenters.values():
+            if self.include_pending:
+                p_cores = sum(t.cores_req for t in getattr(dc, "pending_tasks", []))
+                p_gpus = sum(t.gpu_req for t in getattr(dc, "pending_tasks", []))
+                p_mem = sum(t.mem_req for t in getattr(dc, "pending_tasks", []))
+                self._reserved[dc.dc_id] = [p_cores, p_gpus, p_mem]
+            else:
+                self._reserved[dc.dc_id] = [0.0, 0.0, 0.0]
+
+    def _can_reserve(self, dc, task):
+        r_cores, r_gpus, r_mem = self._reserved.get(dc.dc_id, [0.0, 0.0, 0.0])
+        return (
+            task.cores_req <= (dc.available_cores - r_cores)
+            and task.gpu_req <= (dc.available_gpus - r_gpus)
+            and task.mem_req <= (dc.available_mem - r_mem)
+        )
+
+    def _commit_reservation(self, dc, task):
+        res = self._reserved.setdefault(dc.dc_id, [0.0, 0.0, 0.0])
+        res[0] += task.cores_req
+        res[1] += task.gpu_req
+        res[2] += task.mem_req
+
+    def __call__(self, task, datacenters: dict, logger: logging.Logger = None):
+        if not datacenters:
+            return None
+
+        candidates = []
+        for dc_name, dc in datacenters.items():
+            if self._can_reserve(dc, task) and hasattr(dc, 'get_current_carbon_intensity'):
+                ci = dc.get_current_carbon_intensity(norm=False)
+                if ci is not None:
+                    candidates.append((ci, dc))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: item[0])
+        _, best_dc = candidates[0]
+        self._commit_reservation(best_dc, task)
+        return best_dc.dc_id
+
+
+class DistributeLowestCarbonCapped(DistributeLowestCarbonReserved):
+    """
+    Capacity-capped & queue-aware Lowest Carbon strategy.
+
+    Accounts for both existing pending queue demand and same-step reservations,
+    and caps projected utilization (CPU, GPU, MEM) at `util_cap` before spilling
+    additional tasks to the next cleanest feasible DC. If no DC is under the cap,
+    falls back to un-capped reservation-aware lowest-carbon routing.
+    """
+    def __init__(self, util_cap: float = 0.80):
+        super().__init__(include_pending=True)
+        self.util_cap = float(util_cap)
+
+    def _under_cap(self, dc, task):
+        r_cores, r_gpus, r_mem = self._reserved.get(dc.dc_id, [0.0, 0.0, 0.0])
+        proj_cores_used = (dc.total_cores - dc.available_cores) + r_cores + task.cores_req
+        proj_gpus_used = (dc.total_gpus - dc.available_gpus) + r_gpus + task.gpu_req
+        proj_mem_used = (dc.total_mem_GB - dc.available_mem) + r_mem + task.mem_req
+        cpu_ok = (proj_cores_used / dc.total_cores) <= self.util_cap if dc.total_cores > 0 else True
+        gpu_ok = (proj_gpus_used / dc.total_gpus) <= self.util_cap if dc.total_gpus > 0 else True
+        mem_ok = (proj_mem_used / dc.total_mem_GB) <= self.util_cap if dc.total_mem_GB > 0 else True
+        return cpu_ok and gpu_ok and mem_ok
+
+    def __call__(self, task, datacenters: dict, logger: logging.Logger = None):
+        if not datacenters:
+            return None
+
+        capped_candidates = []
+        fallback_candidates = []
+        for dc_name, dc in datacenters.items():
+            if not hasattr(dc, 'get_current_carbon_intensity'):
+                continue
+            ci = dc.get_current_carbon_intensity(norm=False)
+            if ci is None:
+                continue
+            if self._can_reserve(dc, task):
+                if self._under_cap(dc, task):
+                    capped_candidates.append((ci, dc))
+                else:
+                    fallback_candidates.append((ci, dc))
+
+        chosen_pool = capped_candidates if capped_candidates else fallback_candidates
+        if not chosen_pool:
+            return None
+
+        chosen_pool.sort(key=lambda item: item[0])
+        _, best_dc = chosen_pool[0]
+        self._commit_reservation(best_dc, task)
         return best_dc.dc_id
 
 
