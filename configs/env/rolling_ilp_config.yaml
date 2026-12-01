@@ -1,0 +1,10 @@
+rolling_ilp:
+  calibration_path: results/phase1/fixed_energy_calibration.json
+  backend: gurobi
+  fallback_backend: highs
+  time_limit_s: 30.0
+  mip_rel_gap: 0.000001
+  max_refinements: 2
+  carbon_tolerance_kg: 0.000001
+  horizon_steps: 8
+  history_days: 1

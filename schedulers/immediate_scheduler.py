@@ -31,13 +31,15 @@ def evaluate_batch(state, selected):
     return tuple(runs[c.site_index].windows.get(c.job_index) for c in selected)
 
 
-def earliest_finish(state, choices):
+def earliest_finish(state, choices, *, deadline=None):
     """Choose each task in release order, counting existing and prior batch arrivals."""
     arrivals = [[] for _ in state.sites]
     selected = []
     for job in state.jobs:
         estimates = []
         for c in choices[job.index]:
+            if deadline is not None and perf_counter() >= deadline:
+                raise TimeoutError("Earliest-finish fallback reached the decision budget")
             existing = arrivals[c.site_index]
             window = simulate_site(state.sites[c.site_index], (*existing, (c.arrival_tick, job)),
                                    state.now_ns).windows.get(job.index)
