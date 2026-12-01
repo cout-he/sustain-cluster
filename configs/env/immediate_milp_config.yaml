@@ -1,0 +1,7 @@
+immediate_milp:
+  calibration_path: results/phase1/fixed_energy_calibration.json
+  backend: gurobi
+  fallback_backend: highs
+  time_limit_s: 30.0
+  mip_rel_gap: 0.000001
+  max_refinements: 2
