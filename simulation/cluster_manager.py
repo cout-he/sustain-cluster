@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from rl_components.task import Task
 
-from utils.transmission_cost_loader import load_transmission_matrix
+from utils.transmission_cost_loader import calculate_transmission_usage, load_transmission_matrix
 from utils.transmission_region_mapper import map_location_to_region
 from utils.workload_utils import assign_task_origins, extract_tasks_from_row
 from data.network_cost.network_delay import get_transmission_delay
@@ -378,17 +378,18 @@ class DatacenterClusterManager:
                             cost_per_gb = 0.0
                             transmission_cost = 0.0
                             energy_kwh_transmision = 0.0
+                            transmission_emissions = 0.0
                             ci_origin = 0.0
                         else:
                             cost_per_gb = self.transmission_matrix.loc[origin_region, dest_region]
-                            transmission_cost = cost_per_gb * task.bandwidth_gb
-                            kwh_per_gb = 0.06  # fixed intensity (kWh/GB)
-                            energy_kwh_transmision = task.bandwidth_gb * kwh_per_gb
                             # Use step t's logged CI (dc.step already advanced ci_manager to t+1)
-                            ci_origin = results["datacenter_infos"][origin_dc_name]["__common__"]["ci"] / 1000.0  # kgCO2/kWh
+                            origin_ci_g_per_kwh = results["datacenter_infos"][origin_dc_name]["__common__"]["ci"]
+                            transmission_cost, energy_kwh_transmision, transmission_emissions = (
+                                calculate_transmission_usage(task.bandwidth_gb, cost_per_gb, origin_ci_g_per_kwh)
+                            )
+                            ci_origin = origin_ci_g_per_kwh / 1000.0  # kgCO2/kWh
 
                         transmission_cost_total += transmission_cost
-                        transmission_emissions = energy_kwh_transmision * ci_origin
                         transmission_energy_total += energy_kwh_transmision
                         transmission_emissions_total += transmission_emissions
                             
