@@ -194,9 +194,10 @@ class TaskSchedulingEnv(gym.Env):
 
         # === Step 1: Time encoding (sine/cosine of day of year and hour) ===
         day_of_year = self.current_time.dayofyear
+        days_in_year = 366.0 if self.current_time.is_leap_year else 365.0
         hour_of_day = self.current_time.hour + self.current_time.minute / 60.0
-        day_sin = np.sin(2 * np.pi * day_of_year / 365.0)
-        day_cos = np.cos(2 * np.pi * day_of_year / 365.0)
+        day_sin = np.sin(2 * np.pi * day_of_year / days_in_year)
+        day_cos = np.cos(2 * np.pi * day_of_year / days_in_year)
         hour_sin = np.sin(2 * np.pi * hour_of_day / 24.0)
         hour_cos = np.cos(2 * np.pi * hour_of_day / 24.0)
         time_features = [day_sin, day_cos, hour_sin, hour_cos]

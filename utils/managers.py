@@ -1,3 +1,4 @@
+import calendar
 import os
 import json
 import numpy as np
@@ -6,6 +7,8 @@ import psychrolib as psy
 
 # Set the unit system for psychrolib
 psy.SetUnitSystem(psy.SI)
+
+_WEATHER_CACHE = {}
 
 class CoherentNoise:
     """Class to add coherent noise to the data.
@@ -65,12 +68,13 @@ def normalize(v, min_v, max_v):
     return (v - min_v)/(max_v - min_v)
 
 # Function to generate cosine and sine values for a given hour and day
-def sc_obs(current_hour, current_day):
+def sc_obs(current_hour, current_day, days_in_year=365):
     """Generate sine and cosine of the hour and day
 
     Args:
         current_hour (int): Current hour of the day
         current_day (int): Current day of the year
+        days_in_year (int, optional): Number of days in the year (365 or 366).
 
     Returns:
         List[float]: Sine and cosine of the hour and day
@@ -79,7 +83,7 @@ def sc_obs(current_hour, current_day):
     two_pi = np.pi * 2
 
     norm_hour = round(current_hour/24, 3) * two_pi
-    norm_day = round((current_day)/365, 3) * two_pi
+    norm_day = round((current_day)/float(days_in_year), 3) * two_pi
     
     # Calculate cosine and sine values for the current hour and day
     cos_hour = np.cos(norm_hour)*0.5 + 0.5
@@ -101,11 +105,15 @@ class Time_Manager():
                                        If None, the episode runs indefinitely (or until
                                        another termination condition is met). Defaults to None.
     """
-    def __init__(self, init_day=0, timezone_shift=0, duration_days=None):
+    def __init__(self, init_day=0, timezone_shift=0, duration_days=None, simulation_year=None):
         """Initialize the Time_Manager class."""
         self.start_day_config = init_day # Store the configured initial day
         self.timezone_shift = timezone_shift
         self.duration_days = duration_days
+        self.simulation_year = simulation_year
+        self.days_in_year = (
+            366 if (simulation_year is not None and calendar.isleap(int(simulation_year))) else 365
+        )
         self.timestep_per_hour = 4 # 15-minute timesteps
 
         # Internal state variables initialized in reset()
@@ -141,7 +149,7 @@ class Time_Manager():
         self.hour = init_hour if init_hour is not None else 0
 
         # Ensure day and hour are within valid ranges
-        self.day = int(self.day) % 365 # Wrap around year if needed
+        self.day = int(self.day) % self.days_in_year # Wrap around year if needed
         self.hour = int(self.hour) % 24
 
         # Calculate the absolute timestep within the year
@@ -155,7 +163,7 @@ class Time_Manager():
             self.max_episode_timesteps = None # Run indefinitely
 
         # Return initial time features
-        return sc_obs(self.hour, self.day)
+        return sc_obs(self.hour, self.day, self.days_in_year)
 
 
     def step(self):
@@ -164,7 +172,7 @@ class Time_Manager():
         based on duration.
 
         Returns:
-            int: Current day of the year (0-364).
+            int: Current day of the year (0-364 or 0-365 in leap years).
             float: Current hour of the day (0.0 - 23.75).
             list: Sine and cosine features for the current hour and day.
             bool: Done flag (True if episode duration reached, False otherwise).
@@ -178,7 +186,7 @@ class Time_Manager():
         if self.hour >= 24.0:
             self.hour = 0.0
             self.day += 1
-            if self.day >= 365: # Wrap day around the year
+            if self.day >= self.days_in_year: # Wrap day around the year
                 self.day = 0
                 # Also wrap the absolute timestep if needed, although less critical usually
                 self.current_timestep_in_year = 0
@@ -190,7 +198,7 @@ class Time_Manager():
                 done = True
 
         # Return current day, hour, time features, and done flag
-        return self.day, self.hour, sc_obs(self.hour, self.day), done
+        return self.day, self.hour, sc_obs(self.hour, self.day, self.days_in_year), done
 
     def get_current_state(self):
         """Return current day, hour, time features, and done flag without advancing."""
@@ -198,7 +206,7 @@ class Time_Manager():
         if self.max_episode_timesteps is not None:
             if self.episode_step_counter >= self.max_episode_timesteps:
                 done = True
-        return self.day, self.hour, sc_obs(self.hour, self.day), done
+        return self.day, self.hour, sc_obs(self.hour, self.day, self.days_in_year), done
 
 
 # Class to manage carbon intensity data
@@ -377,13 +385,38 @@ class Weather_Manager():
         # Join the parent directory with the filename
         filename = os.path.join(parent_dir, filename)
 
-        # Load weather data
+        # Load weather data (cached per location & year to avoid recomputing psychrolib wet-bulb)
         if not os.path.exists(filename):
             raise FileNotFoundError(f"Weather data file not found: {filename}")
-        self.weather_df = self._load_weather_data(filename)
-
-        # Interpolate to simulation timestep (15 min)
-        self._interpolate_weather_data()
+        cache_key = (self.location, int(self.simulation_year))
+        if cache_key in _WEATHER_CACHE:
+            cached = _WEATHER_CACHE[cache_key]
+            self.file_utc_offset_hours = cached["file_utc_offset_hours"]
+            self.elevation = cached["elevation"]
+            self.weather_df = cached["weather_df"]
+            self.temperature_data = cached["temperature_data"].copy()
+            self.humidity_data = cached["humidity_data"].copy()
+            self.cloudcover_data = cached["cloudcover_data"].copy()
+            self.windspeed_data = cached["windspeed_data"].copy()
+            self.wet_bulb_data = cached["wet_bulb_data"].copy()
+            self.min_temp, self.max_temp = -30.0, 55.0
+            self.min_wb_temp, self.max_wb_temp = -30.0, 50.0
+            self.norm_temp_data = normalize(self.temperature_data, self.min_temp, self.max_temp)
+            self.norm_wet_bulb_data = normalize(self.wet_bulb_data, self.min_wb_temp, self.max_wb_temp)
+        else:
+            self.weather_df = self._load_weather_data(filename)
+            # Interpolate to simulation timestep (15 min)
+            self._interpolate_weather_data()
+            _WEATHER_CACHE[cache_key] = {
+                "file_utc_offset_hours": self.file_utc_offset_hours,
+                "elevation": self.elevation,
+                "weather_df": self.weather_df,
+                "temperature_data": self.temperature_data.copy(),
+                "humidity_data": self.humidity_data.copy(),
+                "cloudcover_data": self.cloudcover_data.copy(),
+                "windspeed_data": self.windspeed_data.copy(),
+                "wet_bulb_data": self.wet_bulb_data.copy(),
+            }
 
         # Prepare noise and base arrays
         self.coherent_noise = CoherentNoise(base=0, weight=self.weight, desired_std_dev=self.desired_std_dev)
@@ -401,16 +434,30 @@ class Weather_Manager():
         utc_offset_seconds = raw.get("utc_offset_seconds", 0)
         offset_hours = int(round(utc_offset_seconds / 3600.0))
         self.file_utc_offset_hours = offset_hours
+        if "elevation" in raw and raw["elevation"] is not None:
+            self.elevation = float(raw["elevation"])
 
         temp = np.roll(np.asarray(raw["hourly"]["temperature_2m"], dtype=float), -offset_hours)
         rh = np.roll(np.asarray(raw["hourly"]["relative_humidity_2m"], dtype=float), -offset_hours)
         cc = np.roll(np.asarray(raw["hourly"]["cloudcover"], dtype=float), -offset_hours)
         ws = np.roll(np.asarray(raw["hourly"]["windspeed_10m"], dtype=float), -offset_hours)
 
+        # Compute psychrometric wet-bulb temperature from dry-bulb temp, relative humidity, and site elevation
+        atm_pressure = psy.GetStandardAtmPressure(self.elevation)
+        rh_frac = np.clip(rh / 100.0, 0.01, 1.0)
+        wb_hourly = np.array(
+            [
+                psy.GetTWetBulbFromRelHum(float(np.clip(t_c, -40.0, 60.0)), float(r), atm_pressure)
+                for t_c, r in zip(temp, rh_frac)
+            ],
+            dtype=float,
+        )
+
         df = pd.DataFrame({
             "time": pd.to_datetime(raw["hourly"]["time"]),
             "temperature_2m": temp,
             "relative_humidity_2m": rh,
+            "wet_bulb_2m": wb_hourly,
             "cloudcover": cc,
             "windspeed_10m": ws,
         })
@@ -431,13 +478,11 @@ class Weather_Manager():
         self.humidity_data = _interp_cyclic(self.weather_df["relative_humidity_2m"])
         self.cloudcover_data = _interp_cyclic(self.weather_df["cloudcover"])
         self.windspeed_data = _interp_cyclic(self.weather_df["windspeed_10m"])
+        self.wet_bulb_data = _interp_cyclic(self.weather_df["wet_bulb_2m"])
 
-        # Wet bulb estimation (placeholder): here you can use psychrolib if needed
-        self.wet_bulb_data = self.temperature_data * 0.9  # Placeholder
-
-        # Normalize temperature and wet bulb for 30-day local window
-        self.min_temp, self.max_temp = 0, 45
-        self.min_wb_temp, self.max_wb_temp = 0, 45
+        # Normalize temperature and wet bulb without clipping sub-zero winter temperatures
+        self.min_temp, self.max_temp = -30.0, 55.0
+        self.min_wb_temp, self.max_wb_temp = -30.0, 50.0
         self.norm_temp_data = normalize(self.temperature_data, self.min_temp, self.max_temp)
         self.norm_wet_bulb_data = normalize(self.wet_bulb_data, self.min_wb_temp, self.max_wb_temp)
 

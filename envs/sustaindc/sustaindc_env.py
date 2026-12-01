@@ -62,6 +62,7 @@ class SustainDC(gym.Env):
         self.timezone_shift = env_config['timezone_shift']
         self.weather_noise = env_config.get('weather_noise', False)
         self.weather_roll_days_max = env_config.get('weather_roll_days_max', 0)
+        self.physics_mode = env_config.get('physics_mode', 'legacy')
         
         # Assign month according to worker index, if available
         if hasattr(env_config, 'worker_index'):
@@ -87,7 +88,7 @@ class SustainDC(gym.Env):
         # self.ls_env = make_ls_env(month=self.month, test_mode=self.evaluation_mode, n_vars_ci=n_vars_ci, 
         #                           n_vars_energy=n_vars_energy, n_vars_battery=n_vars_battery, queue_max_len=1000)
         self.dc_env, _ = make_dc_env(month=self.month, location=self.location, max_bat_cap_Mw=self.max_bat_cap_Mw, use_ls_cpu_load=True, 
-                                             datacenter_capacity_mw=self.datacenter_capacity_mw, dc_config_file=self.dc_config_file, add_cpu_usage=False, total_cores=self.total_cores, total_gpus=self.total_gpus, dc_memory_GB=self.total_mem_GB)
+                                             datacenter_capacity_mw=self.datacenter_capacity_mw, dc_config_file=self.dc_config_file, add_cpu_usage=False, total_cores=self.total_cores, total_gpus=self.total_gpus, dc_memory_GB=self.total_mem_GB, physics_mode=self.physics_mode)
         self.bat_env = make_bat_fwd_env(month=self.month, max_bat_cap_Mwh=self.dc_env.ranges['max_battery_energy_Mwh'], 
                                         max_dc_pw_MW=10, 
                                         dcload_max=10,
@@ -292,7 +293,7 @@ class SustainDC(gym.Env):
 
         # **Reinitialize the managers with new paths**
         self.simulation_year = init_year
-        self.t_m = Time_Manager(init_day, timezone_shift=self.timezone_shift)
+        self.t_m = Time_Manager(init_day, timezone_shift=self.timezone_shift, simulation_year=self.simulation_year)
         self.ci_manager = CI_Manager(location=self.location, simulation_year=self.simulation_year, timezone_shift=self.timezone_shift)
         self.weather_manager = Weather_Manager(
             location=self.location,
@@ -308,7 +309,7 @@ class SustainDC(gym.Env):
         self.ls_truncated = self.dc_truncated = self.bat_truncated = False
 
         # Local clock for Time_Manager (using floor division for negative timezone shifts)
-        local_init_day = (init_day + (init_hour + self.timezone_shift) // 24) % 365
+        local_init_day = (init_day + (init_hour + self.timezone_shift) // 24) % self.t_m.days_in_year
         local_init_hour = (init_hour + self.timezone_shift) % 24
         self.current_hour = local_init_hour
 

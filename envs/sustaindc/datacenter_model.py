@@ -3,7 +3,7 @@ import numpy as np
 import math
 
 class Server():
-    def __init__(self, full_load_pwr=None, idle_pwr=None, gpu_full_load_pwr=None, gpu_idle_pwr=None, server_config=None): 
+    def __init__(self, full_load_pwr=None, idle_pwr=None, gpu_full_load_pwr=None, gpu_idle_pwr=None, server_config=None, physics_mode="legacy"): 
         """Server class in charge of the energy consumption and thermal calculations of the individual servers
             in a Rack.
 
@@ -13,16 +13,22 @@ class Server():
             gpu_full_load_pwr (float, optional): Power at full capacity for GPU.
             gpu_idle_pwr (float, optional): Power while idle for GPU.
             server_config (config): Configuration for the DC.
+            physics_mode (str): 'legacy' or 'calibrated'.
         """
         self.server_config = server_config
+        self.physics_mode = physics_mode
         
         # CPU power parameters
         self.full_load_pwr = full_load_pwr if full_load_pwr is not None else self.server_config.HP_PROLIANT[0]
         self.idle_pwr = idle_pwr if idle_pwr is not None else self.server_config.HP_PROLIANT[1]
         
         # GPU power parameters
-        self.gpu_full_load_pwr = gpu_full_load_pwr if gpu_full_load_pwr is not None else self.server_config.NVIDIA_V100[1]
-        self.gpu_idle_pwr = gpu_idle_pwr if gpu_idle_pwr is not None else self.server_config.NVIDIA_V100[0]
+        if self.physics_mode == "calibrated":
+            self.gpu_full_load_pwr = gpu_full_load_pwr if gpu_full_load_pwr is not None else 0.0
+            self.gpu_idle_pwr = gpu_idle_pwr if gpu_idle_pwr is not None else 0.0
+        else:
+            self.gpu_full_load_pwr = gpu_full_load_pwr if gpu_full_load_pwr is not None else self.server_config.NVIDIA_V100[1]
+            self.gpu_idle_pwr = gpu_idle_pwr if gpu_idle_pwr is not None else self.server_config.NVIDIA_V100[0]
         
         self.m_cpu = None
         self.c_cpu = None
@@ -110,7 +116,7 @@ class Server():
 
 
 class Rack():
-    def __init__(self, server_config_list, gpu_config_list=None, max_W_per_rack=10000, rack_config=None):
+    def __init__(self, server_config_list, gpu_config_list=None, max_W_per_rack=10000, rack_config=None, physics_mode="legacy"):
         """Defines the rack as a collection of servers
 
         Args:
@@ -118,9 +124,11 @@ class Rack():
             gpu_config_list (list, optional): GPU configuration 
             max_W_per_rack (int): Maximum power allowed for a whole rack. Defaults to 10000.
             rack_config (config): Rack configuration. Defaults to None.
+            physics_mode (str): 'legacy' or 'calibrated'.
         """
         
         self.rack_config = rack_config
+        self.physics_mode = physics_mode
         
         self.server_list = []
         self.has_gpus = gpu_config_list is not None
@@ -141,7 +149,8 @@ class Rack():
                 idle_pwr=server_config['idle_pwr'],
                 gpu_full_load_pwr=gpu_full_load_pwr,
                 gpu_idle_pwr=gpu_idle_pwr,
-                server_config=self.rack_config
+                server_config=self.rack_config,
+                physics_mode=self.physics_mode,
             ))
             
             # Track power for capacity planning
@@ -383,7 +392,10 @@ class Rack():
             tuple: (cpu_power, itfan_power, gpu_power)
         """
         # CPU power calculation
-        base_cpu_power_ratio = (self.m_cpu+0.05)*inlet_temp + self.c_cpu
+        if self.physics_mode == "calibrated":
+            base_cpu_power_ratio = self.m_cpu * inlet_temp + self.c_cpu
+        else:
+            base_cpu_power_ratio = (self.m_cpu+0.05)*inlet_temp + self.c_cpu
         cpu_power_ratio_at_inlet_temp = base_cpu_power_ratio + self.ratio_shift_max_cpu*(ITE_load_pct/100)
         temp_arr = np.concatenate((self.idle_pwr.reshape(1,-1),
                             (self.full_load_pwr*cpu_power_ratio_at_inlet_temp).reshape(1,-1)),
@@ -399,6 +411,8 @@ class Rack():
             alpha = self.gpu_idle_pwr
             beta = self.gpu_full_load_pwr - self.gpu_idle_pwr
             gpu_power = alpha + beta * np.log2(1 + x)
+            if self.physics_mode == "calibrated":
+                gpu_power = np.where(self.gpu_full_load_pwr > 0.0, gpu_power, 0.0)
                     
         # IT fan power calculation - respond to the highest heat load
         # Add heats generated
@@ -457,7 +471,7 @@ class Rack():
 
 
 class DataCenter_ITModel():
-    def __init__(self, num_racks, dc_memory_GB, rack_supply_approach_temp_list, rack_CPU_config, rack_GPU_config=None, max_W_per_rack=10000, DC_ITModel_config=None, chiller_sizing=False):
+    def __init__(self, num_racks, dc_memory_GB, rack_supply_approach_temp_list, rack_CPU_config, rack_GPU_config=None, max_W_per_rack=10000, DC_ITModel_config=None, chiller_sizing=False, physics_mode="legacy"):
         """Creates the DC from a giving DC configuration
 
         Args:
@@ -469,8 +483,10 @@ class DataCenter_ITModel():
             max_W_per_rack (int): Maximum power allowed for a whole rack. Defaults to 10000.
             DC_ITModel_config (config): Data center configuration. Defaults to None.
             chiller_sizing (bool): Whether to perform Chiller Power Sizing. Defaults to False.
+            physics_mode (str): 'legacy' or 'calibrated'.
         """
         self.DC_ITModel_config = DC_ITModel_config
+        self.physics_mode = physics_mode
         self.racks_list = []
         self.rack_supply_approach_temp_list = rack_supply_approach_temp_list
         self.rack_CPU_config = rack_CPU_config
@@ -486,13 +502,15 @@ class DataCenter_ITModel():
                     self.rack_CPU_config[i], 
                     self.rack_GPU_config[i], 
                     max_W_per_rack=max_W_per_rack, 
-                    rack_config=self.DC_ITModel_config
+                    rack_config=self.DC_ITModel_config,
+                    physics_mode=self.physics_mode,
                 ))
             else:
                 self.racks_list.append(Rack(
                     self.rack_CPU_config[i], 
                     max_W_per_rack=max_W_per_rack, 
-                    rack_config=self.DC_ITModel_config
+                    rack_config=self.DC_ITModel_config,
+                    physics_mode=self.physics_mode,
                 ))
         
         self.total_datacenter_full_load()
@@ -530,29 +548,44 @@ class DataCenter_ITModel():
             GPU_load_pct=gpu_util,
             MEMORY_load_pct=mem_util
         )
-        
+
+        if self.physics_mode == "calibrated" and self.has_gpus:
+            # Compute GPU power from exact logical total_gpus so CPU-to-GPU ratio does not distort W/GPU
+            total_gpus = float(getattr(self.DC_ITModel_config, "total_gpus", 0))
+            v100_spec = getattr(self.DC_ITModel_config, "NVIDIA_V100", [25.0, 250.0])
+            alpha = float(v100_spec[0])
+            beta = float(v100_spec[1]) - alpha
+            x_gpu = max(0.0, float(gpu_util)) / 100.0
+            rack_gpu_power = (total_gpus * (alpha + beta * math.log2(1.0 + x_gpu))) / max(num_racks, 1)
+
         background_memory_power = 0.07 * self.dc_memory_GB / num_racks  # assume uniform per-rack memory power
 
         total_power_per_rack = rack_cpu_power + rack_itfan_power + rack_gpu_power + background_memory_power
 
-        # === Thermal model constants ===
-        c = 1.918
-        d = 1.096
-        e = 0.824
-        f = 0.526
-        g = -14.01
-
+        # === Thermal model ===
         fan_v = rack.get_total_rack_fan_v()
-        power_term = total_power_per_rack ** d
-        airflow_term = self.DC_ITModel_config.C_AIR * self.DC_ITModel_config.RHO_AIR * fan_v ** e * f
+        if self.physics_mode == "calibrated":
+            # First-Law energy balance: Delta_T = Q / (m_air * c_air)
+            m_air = self.DC_ITModel_config.RHO_AIR * max(float(np.sum(fan_v)), 0.05)
+            delta_t = total_power_per_rack / (self.DC_ITModel_config.C_AIR * m_air)
+            outlet_temp = rack_inlet_temp + float(np.clip(delta_t, 2.0, 35.0))
+        else:
+            c = 1.918
+            d = 1.096
+            e = 0.824
+            f = 0.526
+            g = -14.01
 
-        outlet_temp = rack_inlet_temp + c * power_term / airflow_term + g
+            power_term = total_power_per_rack ** d
+            airflow_term = self.DC_ITModel_config.C_AIR * self.DC_ITModel_config.RHO_AIR * fan_v ** e * f
 
-        if outlet_temp > 80:
-            print(f'[WARNING] High outlet temp: {outlet_temp:.2f}C')
-        if outlet_temp - rack_inlet_temp < 2:
-            print(f'[ERROR] Delta-T too small: {outlet_temp - rack_inlet_temp:.2f}')
-            raise Exception("Temperature rise is unreasonably low.")
+            outlet_temp = rack_inlet_temp + c * power_term / airflow_term + g
+
+            if outlet_temp > 80:
+                print(f'[WARNING] High outlet temp: {outlet_temp:.2f}C')
+            if outlet_temp - rack_inlet_temp < 2:
+                print(f'[ERROR] Delta-T too small: {outlet_temp - rack_inlet_temp:.2f}')
+                raise Exception("Temperature rise is unreasonably low.")
 
         # === Scale values across all racks ===
         rackwise_cpu_pwr = [rack_cpu_power] * num_racks
@@ -676,6 +709,48 @@ def calculate_chiller_power(max_cooling_cap, load, ambient_temp):
     total_heat_rejection = load + power
 
     return power if oper_part_load_rat > 0 else 0
+
+
+def calibrated_hvac_power_w(it_power_w: float, it_rated_w: float, ambient_temp_c: float, wet_bulb_c: float):
+    """
+    Thermodynamically consistent DC cooling & power-overhead model (First-Law compliant):
+      - Q_thermal = P_IT (100% IT electrical power converted to heat)
+      - Power distribution / UPS loss: 8% of P_IT
+      - Air-side free-cooling economizer when T_amb <= 10 C blending linearly to full mechanical chiller at T_amb >= 22 C
+      - Carnot-consistent centrifugal chiller COP degrading with wet-bulb temp + quadratic part-load curve
+      - Cooling tower fan rated at 3% of rated IT thermal load, scaling cubically with airflow, plus pumps
+
+    Returns:
+        tuple: (total_hvac_w, chiller_w, ct_fan_w)
+    """
+    if it_power_w <= 0.0:
+        return 0.0, 0.0, 0.0
+
+    ups_pdu_w = 0.08 * it_power_w
+    q_load_w = it_power_w
+    plr = float(np.clip(it_power_w / max(it_rated_w, 1.0), 0.05, 1.0))
+
+    econ_frac = float(np.clip((22.0 - ambient_temp_c) / 12.0, 0.0, 1.0))
+    mech_frac = 1.0 - econ_frac
+
+    econ_fan_w = econ_frac * (0.04 + 0.06 * (plr ** 2.2)) * it_power_w
+
+    t_evap_k = 7.0 + 273.15
+    t_cond_c = max(15.0, wet_bulb_c + 8.0)
+    delta_t_lift = max(8.0, t_cond_c - 7.0)
+    cop_full = float(np.clip(0.50 * (t_evap_k / delta_t_lift), 2.4, 6.5))
+    plr_mult = 0.85 + 0.15 * plr + 0.35 * (plr ** 2)
+    cop_eff = cop_full / plr_mult
+    chiller_w = mech_frac * (q_load_w / cop_eff)
+
+    ct_rated_fan_w = 0.03 * max(it_rated_w, 1.0)
+    ct_approach_scale = float(np.clip(25.0 / max(45.0 - wet_bulb_c, 8.0), 0.4, 2.5))
+    ct_airflow_ratio = float(np.clip(plr * ct_approach_scale, 0.0, 1.25))
+    ct_fan_w = mech_frac * ct_rated_fan_w * (ct_airflow_ratio ** 3)
+    pumps_w = (0.015 + 0.020 * mech_frac) * it_power_w
+
+    total_hvac_w = ups_pdu_w + econ_fan_w + chiller_w + ct_fan_w + pumps_w
+    return float(total_hvac_w), float(chiller_w), float(ct_fan_w)
 
 
 def calculate_HVAC_power(CRAC_setpoint, avg_CRAC_return_temp, ambient_temp, data_center_full_load, DC_Config, ctafr=None):

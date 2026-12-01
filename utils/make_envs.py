@@ -86,6 +86,7 @@ def make_dc_env(month : int = 1,
                 total_cores : int = 0,
                 total_gpus : int = 0,
                 dc_memory_GB : int = 0,
+                physics_mode : str = "legacy",
                 ):
     """Method that creates the data center environment with the timeline, location, proper data files, gym specifications and auxiliary methods
 
@@ -260,7 +261,8 @@ def make_dc_env(month : int = 1,
                     max_temp=max_temp,
                     action_definition=action_definition,
                     DC_Config=dc_config,
-                    episode_length_in_time=episode_length_in_time
+                    episode_length_in_time=episode_length_in_time,
+                    physics_mode=physics_mode,
                     )
     
     # Update max DC power to include all components (CPU, GPU, cooling)

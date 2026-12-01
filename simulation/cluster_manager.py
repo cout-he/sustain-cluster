@@ -1,3 +1,4 @@
+import calendar
 import random
 import os
 import zipfile
@@ -30,7 +31,7 @@ class DatacenterClusterManager:
     def __init__(self, config_list, simulation_year, init_day, init_hour, strategy="priority_order", 
                  tasks_file_path=None, shuffle_datacenter_order=False, cloud_provider="gcp", logger=None,
                  randomize_start=False, weather_noise=False, weather_roll_days_max=0,
-                 workload_scale=1, task_scale=5, sla_multiplier=1.5):
+                 workload_scale=1, task_scale=5, sla_multiplier=1.5, physics_mode="legacy"):
         """
         Initializes multiple datacenters using SustainDC and loads tasks.
 
@@ -55,6 +56,7 @@ class DatacenterClusterManager:
             config['init_hour'] = init_hour
             config['weather_noise'] = weather_noise
             config['weather_roll_days_max'] = weather_roll_days_max
+            config['physics_mode'] = physics_mode
             
             # Convert CPU/GPU/MEM to estimated MW
             total_cores = config["total_cores"]
@@ -130,8 +132,9 @@ class DatacenterClusterManager:
             self.random_init_hour = int(init_hour)
         elif self.randomize_start:
             rng = np.random.default_rng(seed)
+            days_in_year = 366 if calendar.isleap(self.random_year) else 365
             low_day = max(0, self.init_day - 7)
-            high_day = min(364, self.init_day + 7)
+            high_day = min(days_in_year - 1, self.init_day + 7)
             self.random_init_day = int(rng.integers(low_day, high_day + 1))
             self.random_init_hour = int(rng.integers(0, 24))
         else:

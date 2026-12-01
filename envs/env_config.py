@@ -19,6 +19,8 @@ def get_default_config():
 
         # Offline evaluation flag
         'evaluation': False,
+        # Physics fidelity mode: 'legacy' (original SustainCluster) or 'calibrated' (H1-H3 & I1-I2 fixed)
+        'physics_mode': 'legacy',
     }
 
 class EnvConfig(dict):

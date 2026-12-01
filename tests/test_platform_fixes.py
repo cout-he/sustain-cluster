@@ -250,3 +250,146 @@ def test_p1_same_step_overcommit_vs_reservation_and_sla_multiplier():
     assert any(t.queue_arrival_time == start for t in sample_tasks)
 
 
+def test_p5_real_wet_bulb_and_2024_leap_year_alignment():
+    """Verify P5: real psychrolib wet-bulb temperature and 2024 leap-year alignment in March & December."""
+    import psychrolib as psy
+    psy.SetUnitSystem(psy.SI)
+
+    sim_cfg = copy.deepcopy(load_yaml(os.path.join(REPO_ROOT, "configs/env/sim_config.yaml"))["simulation"])
+    dc_cfg = copy.deepcopy(load_yaml(os.path.join(REPO_ROOT, "configs/env/datacenters.yaml"))["datacenters"])
+    reward_cfg = copy.deepcopy(load_yaml(os.path.join(REPO_ROOT, "configs/env/reward_config.yaml"))["reward"])
+
+    for (yr, mo, dy, hr) in [(2024, 3, 15, 5), (2024, 12, 30, 5)]:
+        start = pd.Timestamp(datetime.datetime(yr, mo, dy, hr, 0, tzinfo=datetime.timezone.utc))
+        end = start + datetime.timedelta(days=1)
+        sc = copy.deepcopy(sim_cfg)
+        sc.update({"year": yr, "month": mo, "init_day": dy, "init_hour": hr, "duration_days": 1, "strategy": "local_only"})
+        cluster = DatacenterClusterManager(
+            config_list=copy.deepcopy(dc_cfg),
+            simulation_year=yr,
+            init_day=start.dayofyear - 1,
+            init_hour=hr,
+            strategy="local_only",
+            tasks_file_path=os.path.join(REPO_ROOT, sc["workload_path"]),
+            shuffle_datacenter_order=False,
+            cloud_provider=sc["cloud_provider"],
+            randomize_start=False,
+            weather_noise=False,
+        )
+        env = TaskSchedulingEnv(
+            cluster_manager=cluster,
+            start_time=start,
+            end_time=end,
+            reward_fn=CompositeReward(components=reward_cfg["components"], normalize=False),
+            sim_config=sc,
+        )
+        env.reset(seed=123)
+        expected_idx = (start.dayofyear - 1) * 96 + hr * 4
+        _, _, _, _, info = env.step([])
+
+        ts_str = start.strftime("%Y-%m-%d %H:%M")
+        for i in range(1, 6):
+            name = f"DC{i}"
+            dc = env.cluster_manager.datacenters[name]
+            loc = dc.location
+            common = info["datacenter_infos"][name]["__common__"]
+
+            # Leap year Time_Manager must have 366 days
+            assert dc.t_m.days_in_year == 366
+            assert dc.ci_manager.time_step == (expected_idx + 1) % (8784 * 4)
+            assert dc.weather_manager.time_step == (expected_idx + 1) % (8784 * 4)
+            assert dc.price_manager.index == (expected_idx + 1) % (8784 * 4)
+
+            ci_df = pd.read_csv(os.path.join(REPO_ROOT, f"data/carbon_intensity/{loc}/{yr}/{loc}_{yr}_hourly.csv"))
+            raw_ci = float(ci_df[ci_df["Datetime (UTC)"].astype(str).str.startswith(ts_str)].filter(like="direct").iloc[0, 0])
+
+            pr_df = pd.read_csv(os.path.join(REPO_ROOT, f"data/electricity_prices/standardized/{loc}/{yr}/{loc}_electricity_prices_{yr}.csv"))
+            raw_pr = float(pr_df[pr_df["Datetime (UTC)"].astype(str).str.startswith(ts_str)]["Price (USD/MWh)"].iloc[0])
+
+            with open(os.path.join(REPO_ROOT, f"data/weather/{loc}/{yr}.json"), encoding="utf-8") as f:
+                w = json.load(f)
+            local_ts = (start.tz_localize(None) + pd.Timedelta(seconds=w["utc_offset_seconds"])).strftime("%Y-%m-%dT%H:%M")
+            h_idx = w["hourly"]["time"].index(local_ts)
+            raw_temp = float(w["hourly"]["temperature_2m"][h_idx])
+            raw_rh = float(w["hourly"]["relative_humidity_2m"][h_idx]) / 100.0
+            raw_elev = float(w.get("elevation", 27.0))
+            expected_wb = psy.GetTWetBulbFromRelHum(raw_temp, max(0.01, min(1.0, raw_rh)), psy.GetStandardAtmPressure(raw_elev))
+
+            assert abs(float(common["ci"]) - raw_ci) < 1e-6, f"{name} {ts_str} CI mismatch"
+            assert abs(float(common["weather"]) - raw_temp) < 1e-6, f"{name} {ts_str} temp mismatch"
+            assert abs(float(dc.dc_env.wet_bulb) - expected_wb) < 1e-4, f"{name} {ts_str} wet_bulb mismatch"
+            # Verify raw price aligns (modulo IQR clipping)
+            if 10.0 < raw_pr < 150.0:
+                assert abs(float(common["price_USD_mwh"]) - raw_pr) < 1e-4, f"{name} {ts_str} price mismatch"
+
+
+def test_calibrated_physics_mode_fixes_h1_h3_and_i1_i2():
+    """Verify physics_mode='calibrated' fixes Bugs H1-H3 (HVAC) and I1-I2 (phantom GPUs & idle CPU overpower)."""
+    sim_cfg = copy.deepcopy(load_yaml(os.path.join(REPO_ROOT, "configs/env/sim_config.yaml"))["simulation"])
+    dc_cfg = copy.deepcopy(load_yaml(os.path.join(REPO_ROOT, "configs/env/datacenters.yaml"))["datacenters"])
+
+    cluster_cal = DatacenterClusterManager(
+        config_list=copy.deepcopy(dc_cfg),
+        simulation_year=2023,
+        init_day=0,
+        init_hour=5,
+        strategy="local_only",
+        tasks_file_path=os.path.join(REPO_ROOT, sim_cfg["workload_path"]),
+        shuffle_datacenter_order=False,
+        cloud_provider=sim_cfg["cloud_provider"],
+        randomize_start=False,
+        weather_noise=False,
+        physics_mode="calibrated",
+    )
+
+    dw_per_gpu = {}
+    dw_gpu_only = {}
+    for dn, dc in cluster_cal.datacenters.items():
+        dc_env = dc.dc_env
+        dc_env.set_ambient_temp(20.0, 15.0)
+        dc_env.update_workloads(0.0, 0.0, 0.0)
+        _, _, _, _, info_idle = dc_env.step(22.0)
+        gpu_idle = float(sum(dc_env.rackwise_gpu_pwr))
+
+        dc_env.update_workloads(1.0, 1.0, 1.0)
+        _, _, _, _, info_full = dc_env.step(22.0)
+
+        dc_env.update_workloads(0.0, 0.0, 0.10)
+        _, _, _, _, info_g10 = dc_env.step(22.0)
+        gpu_g10 = float(sum(dc_env.rackwise_gpu_pwr))
+
+        it_idle = info_idle["dc_ITE_total_power_kW"] * 1e3
+        it_full = info_full["dc_ITE_total_power_kW"] * 1e3
+        it_g10 = info_g10["dc_ITE_total_power_kW"] * 1e3
+
+        # Bug I2 fixed: idle IT is realistic (<25% of full load, not >50% from +0.05 CPU overpower)
+        assert it_idle < 0.25 * it_full, f"{dc.location} idle IT too high: {it_idle:.1f} vs full {it_full:.1f}"
+        dw_per_gpu[dc.location] = (it_g10 - it_idle) / (0.10 * dc.total_gpus)
+        dw_gpu_only[dc.location] = (gpu_g10 - gpu_idle) / (0.10 * dc.total_gpus)
+
+    # Bug I1 fixed: pure GPU marginal W/logical GPU is identical (<0.1% spread), total IT incl. chassis fan <6% (vs 700% legacy!)
+    g_vals = list(dw_gpu_only.values())
+    assert (max(g_vals) - min(g_vals)) / max(g_vals) < 1e-3, f"GPU power per logical GPU mismatch: {dw_gpu_only}"
+    vals = list(dw_per_gpu.values())
+    rel_spread = (max(vals) - min(vals)) / max(vals)
+    assert rel_spread < 0.06, f"Phantom GPU bug still present: {dw_per_gpu}"
+
+    # Bugs H1-H3 fixed: First-Law Q_crac == P_IT, realistic PUE in [1.10, 1.65], monotonic chiller vs T_amb
+    dc1_env = cluster_cal.datacenters["DC1"].dc_env
+    dc1_env.update_workloads(0.5, 0.5, 0.5)
+    comp_by_t = {}
+    for t_amb, t_wb in [(4.0, 1.0), (15.0, 11.0), (25.0, 20.0), (35.0, 28.0)]:
+        dc1_env.set_ambient_temp(t_amb, t_wb)
+        _, _, _, _, info = dc1_env.step(22.0)
+        it_kw = info["dc_ITE_total_power_kW"]
+        tot_kw = info["dc_total_power_kW"]
+        pue = tot_kw / it_kw
+        assert abs(dc1_env.CRAC_Cooling_load - it_kw * 1e3) < 1e-3, "First-Law Q_crac == P_IT violated"
+        assert 1.10 <= pue <= 1.65, f"Unrealistic calibrated PUE={pue:.3f} at T_amb={t_amb}"
+        comp_by_t[t_amb] = info["dc_Compressor_total_power_kW"]
+
+    assert comp_by_t[4.0] == 0.0
+    assert comp_by_t[35.0] > comp_by_t[25.0] > comp_by_t[15.0] > comp_by_t[4.0]
+
+
+

@@ -25,6 +25,7 @@ class dc_gymenv(gym.Env):
                        DC_Config : dict,
                        seed : int = 123,
                        episode_length_in_time : pd.Timedelta = None,  # can be 1 week in minutes eg pd.Timedelta('7days')
+                       physics_mode : str = "legacy",
                        ):
         """Creates the data center environment
 
@@ -65,6 +66,7 @@ class dc_gymenv(gym.Env):
         self.obs_max = []
         self.obs_min = []
         self.DC_Config = DC_Config
+        self.physics_mode = physics_mode
                 
         # Initialize data center model with GPU support if available
         gpu_config = None
@@ -77,10 +79,20 @@ class dc_gymenv(gym.Env):
                                                 rack_CPU_config=self.DC_Config.RACK_CPU_CONFIG,
                                                 rack_GPU_config=gpu_config,  # Add GPU config
                                                 max_W_per_rack=self.DC_Config.MAX_W_PER_RACK,
-                                                DC_ITModel_config=self.DC_Config)
+                                                DC_ITModel_config=self.DC_Config,
+                                                physics_mode=self.physics_mode)
         
         # Check if the data center has GPUs
         self.has_gpus = self.dc.has_gpus
+        self._it_rated_w = None
+        if self.physics_mode == "calibrated":
+            res_rated = self.dc.compute_datacenter_IT_load_outlet_temp(
+                ITE_load_pct_list=[100.0] * self.DC_Config.NUM_RACKS,
+                CRAC_setpoint=22.0,
+                GPU_load_pct_list=[100.0] * self.DC_Config.NUM_RACKS if self.has_gpus else None,
+                MEMORY_load_pct_list=[100.0] * self.DC_Config.NUM_RACKS,
+            )
+            self._it_rated_w = float(sum(res_rated[0]) + sum(res_rated[1]) + sum(res_rated[2]) + (sum(res_rated[3]) if len(res_rated) == 5 else 0.0))
         
         self.CRAC_Fan_load, self.CRAC_cooling_load, self.Compressor_load, self.CW_pump_load, self.CT_pump_load = None, None, None, None, None
         # self.HVAC_load = self.ranges['Facility Total HVAC Electricity Demand Rate(Whole Building)'][0]
@@ -203,14 +215,29 @@ class dc_gymenv(gym.Env):
         # Calculate total power including GPU if present
         data_center_total_ITE_Load = sum(self.rackwise_cpu_pwr) + sum(self.rackwise_itfan_pwr) + sum(self.rackwise_gpu_pwr) + sum(rackwise_memory_power)
         
-        self.CRAC_Fan_load, self.CT_Cooling_load, self.CRAC_Cooling_load, self.Compressor_load, self.CW_pump_load, self.CT_pump_load = DataCenter.calculate_HVAC_power(
-            CRAC_setpoint=self.raw_curr_stpt,
-            avg_CRAC_return_temp=avg_CRAC_return_temp,
-            ambient_temp=self.ambient_temp,
-            data_center_full_load=data_center_total_ITE_Load,  # Use total load including GPU
-            DC_Config=self.DC_Config
-        )
-        self.HVAC_load = self.CT_Cooling_load + self.Compressor_load
+        if self.physics_mode == "calibrated":
+            total_hvac_w, comp_w, ct_w = DataCenter.calibrated_hvac_power_w(
+                it_power_w=data_center_total_ITE_Load,
+                it_rated_w=self._it_rated_w,
+                ambient_temp_c=self.ambient_temp,
+                wet_bulb_c=getattr(self, "wet_bulb", max(-10.0, self.ambient_temp - 4.0)),
+            )
+            self.CRAC_Fan_load = 0.0
+            self.CT_Cooling_load = ct_w
+            self.CRAC_Cooling_load = data_center_total_ITE_Load
+            self.Compressor_load = comp_w
+            self.CW_pump_load = 0.0
+            self.CT_pump_load = 0.0
+            self.HVAC_load = total_hvac_w
+        else:
+            self.CRAC_Fan_load, self.CT_Cooling_load, self.CRAC_Cooling_load, self.Compressor_load, self.CW_pump_load, self.CT_pump_load = DataCenter.calculate_HVAC_power(
+                CRAC_setpoint=self.raw_curr_stpt,
+                avg_CRAC_return_temp=avg_CRAC_return_temp,
+                ambient_temp=self.ambient_temp,
+                data_center_full_load=data_center_total_ITE_Load,  # Use total load including GPU
+                DC_Config=self.DC_Config
+            )
+            self.HVAC_load = self.CT_Cooling_load + self.Compressor_load
 
         # Set the additional attributes for the cooling tower water usage calculation
         self.dc.hot_water_temp = avg_CRAC_return_temp  # °C
@@ -231,8 +258,8 @@ class dc_gymenv(gym.Env):
             'dc_ITE_total_power_kW': data_center_total_ITE_Load / 1e3,
             'dc_CT_total_power_kW': self.CT_Cooling_load / 1e3,
             'dc_Compressor_total_power_kW': self.Compressor_load / 1e3,
-            'dc_HVAC_total_power_kW': (self.CT_Cooling_load + self.Compressor_load) / 1e3,
-            'dc_total_power_kW': (data_center_total_ITE_Load + self.CT_Cooling_load + self.Compressor_load) / 1e3,
+            'dc_HVAC_total_power_kW': self.HVAC_load / 1e3,
+            'dc_total_power_kW': (data_center_total_ITE_Load + self.HVAC_load) / 1e3,
             'dc_crac_setpoint': self.raw_curr_stpt,
             'dc_cpu_workload_fraction': self.cpu_load_frac,
             'dc_gpu_workload_fraction': self.gpu_load_frac if self.has_gpus else 0,  # Added GPU workload
