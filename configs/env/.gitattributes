@@ -1,0 +1,2 @@
+# Keep the bytes used to fingerprint the frozen Phase 3 calibration.
+phase3_energy_calibration.json -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

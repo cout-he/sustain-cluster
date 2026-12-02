@@ -1,0 +1,4 @@
+dynamic_milp:
+  rolling_config_path: configs/env/rolling_ilp_config.yaml
+  dynamic_calibration_path: configs/env/phase3_energy_calibration.json
+  weather_holdout_days: 7
