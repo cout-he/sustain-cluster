@@ -1,0 +1,36 @@
+# Official Paper Main Experiment Configuration
+# Keeps original configs/env/datacenters.yaml and configs/env/sim_config.yaml untouched.
+# Rationale:
+#   - capacity_scale: 1.0 preserves full SustainCluster Table 8 fleet scale (min 300 GPUs > max single-task 95.96 GPUs -> zero deadlock)
+#   - workload_scale: 5 provides 5x high-load pressure (~46% controllable energy share) with identical CPU/GPU structure
+#   - physics_mode: "calibrated" fixes HVAC H1-H3 and IT I1-I2 distortions while preserving P5 real wet-bulb & 2024 leap-year alignment
+#   - sla_multiplier: 4.0 is the primary deferrable spatiotemporal regime (1.5 is retained as tight-SLA spatial control)
+#   - For fast prototyping only, capacity_scale=0.333 (min 100 GPUs > 96 GPUs) may be used; all formal paper results use 1.0 + 5x.
+
+simulation:
+  year: 2023
+  month: 1
+  init_day: 1
+  init_hour: 5
+  duration_days: 7
+  timestep_minutes: 15
+
+  workload_path: "data/workload/alibaba_2020_dataset/result_df_full_year_2020.pkl"
+  capacity_scale: 1.0
+  workload_scale: 5
+  task_scale: 5
+  physics_mode: "calibrated"
+  sla_multiplier: 4.0
+  sla_multiplier_spatial_control: 1.5
+
+  cloud_provider: "aws"
+  shuffle_datacenters: false
+  randomize_start: false
+  weather_noise: false
+  strategy: "lowest_carbon_reserved"
+  use_tensorboard: false
+  log_dir: "runs/paper_main"
+
+  disable_defer_action: true
+  single_action_mode: true
+  aggregation_method: "average"

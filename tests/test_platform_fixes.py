@@ -392,4 +392,42 @@ def test_calibrated_physics_mode_fixes_h1_h3_and_i1_i2():
     assert comp_by_t[35.0] > comp_by_t[25.0] > comp_by_t[15.0] > comp_by_t[4.0]
 
 
+def test_capacity_scale_deep_copy_and_paper_config():
+    """Verify DatacenterClusterManager(capacity_scale=...) deep-copies without mutating dc_cfg and sim_config_paper.yaml matches main setting."""
+    paper_cfg = load_yaml(os.path.join(REPO_ROOT, "configs/env/sim_config_paper.yaml"))["simulation"]
+    assert paper_cfg["capacity_scale"] == 1.0
+    assert paper_cfg["workload_scale"] == 5
+    assert paper_cfg["physics_mode"] == "calibrated"
+    assert paper_cfg["sla_multiplier"] == 4.0
+    assert paper_cfg["sla_multiplier_spatial_control"] == 1.5
+
+    dc_cfg = load_yaml(os.path.join(REPO_ROOT, "configs/env/datacenters.yaml"))["datacenters"]
+    orig_snapshot = copy.deepcopy(dc_cfg)
+
+    cluster_scaled = DatacenterClusterManager(
+        config_list=dc_cfg,
+        simulation_year=2023,
+        init_day=0,
+        init_hour=5,
+        strategy="local_only",
+        tasks_file_path=os.path.join(REPO_ROOT, paper_cfg["workload_path"]),
+        shuffle_datacenter_order=False,
+        cloud_provider=paper_cfg["cloud_provider"],
+        randomize_start=False,
+        weather_noise=False,
+        workload_scale=1,
+        sla_multiplier=4.0,
+        physics_mode="calibrated",
+        capacity_scale=0.333,
+    )
+    # Input dc_cfg must NOT be mutated
+    assert dc_cfg == orig_snapshot
+    assert cluster_scaled.capacity_scale == 0.333
+    # Verify scaled capacities (CL-SIC 300 GPUs -> 100 GPUs > max task 95.96 GPUs)
+    assert cluster_scaled.datacenters["DC1"].total_gpus == 333
+    assert cluster_scaled.datacenters["DC3"].total_gpus == 100
+    assert cluster_scaled.datacenters["DC5"].total_gpus == 100
+
+
+
 

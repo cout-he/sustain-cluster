@@ -1,4 +1,5 @@
 import calendar
+import copy
 import random
 import os
 import zipfile
@@ -31,7 +32,8 @@ class DatacenterClusterManager:
     def __init__(self, config_list, simulation_year, init_day, init_hour, strategy="priority_order", 
                  tasks_file_path=None, shuffle_datacenter_order=False, cloud_provider="gcp", logger=None,
                  randomize_start=False, weather_noise=False, weather_roll_days_max=0,
-                 workload_scale=1, task_scale=5, sla_multiplier=1.5, physics_mode="legacy"):
+                 workload_scale=1, task_scale=5, sla_multiplier=1.5, physics_mode="legacy",
+                 capacity_scale=1.0):
         """
         Initializes multiple datacenters using SustainDC and loads tasks.
 
@@ -48,9 +50,24 @@ class DatacenterClusterManager:
             randomize_start (bool): Whether to randomize start day/hour when reset() is called without explicit UTC time.
             weather_noise (bool): Whether to enable coherent noise in Weather_Manager.
             weather_roll_days_max (int): Max random day roll in Weather_Manager (0 disables rolling).
+            workload_scale (int): Concurrent workload multiplier (default 1; paper main setting uses 5).
+            task_scale (int): Per-task resource scale factor (default 5).
+            sla_multiplier (float): SLA deadline multiplier (default 1.5; spatiotemporal main setting uses 4.0).
+            physics_mode (str): 'legacy' (original SustainCluster) or 'calibrated' (fixes H1-H3 & I1-I2).
+            capacity_scale (float): Optional DC capacity scaling factor applied to a deep copy of config_list (default 1.0).
         """
-        # Inject simulation parameters into each datacenter's configuration
-        for config in config_list:
+        self.capacity_scale = float(capacity_scale)
+        self.physics_mode = physics_mode
+
+        # Deep-copy each DC config so caller's original datacenters.yaml dict is never mutated
+        effective_configs = []
+        for raw_config in config_list:
+            config = copy.deepcopy(raw_config)
+            if abs(self.capacity_scale - 1.0) > 1e-9:
+                config["total_cores"] = max(100, int(round(config["total_cores"] * self.capacity_scale)))
+                config["total_gpus"] = max(10, int(round(config["total_gpus"] * self.capacity_scale)))
+                config["total_mem"] = max(100, int(round(config["total_mem"] * self.capacity_scale)))
+
             config['simulation_year'] = simulation_year
             config['init_day'] = init_day
             config['init_hour'] = init_hour
@@ -71,8 +88,9 @@ class DatacenterClusterManager:
             capacity_mw = total_power_watt / 1e6
 
             config["datacenter_capacity_mw"] = capacity_mw  # Inject into env_config
+            effective_configs.append(config)
     
-        self.datacenters = {f"DC{i+1}": SustainDC(config) for i, config in enumerate(config_list)}
+        self.datacenters = {f"DC{i+1}": SustainDC(config) for i, config in enumerate(effective_configs)}
         self.simulation_year = simulation_year
         self.init_day = init_day
         self.init_hour = init_hour
