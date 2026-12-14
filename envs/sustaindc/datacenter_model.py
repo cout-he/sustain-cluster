@@ -391,50 +391,37 @@ class Rack():
         Returns:
             tuple: (cpu_power, itfan_power, gpu_power)
         """
-        # CPU power calculation
-        if self.physics_mode == "calibrated":
-            base_cpu_power_ratio = self.m_cpu * inlet_temp + self.c_cpu
-        else:
-            base_cpu_power_ratio = (self.m_cpu+0.05)*inlet_temp + self.c_cpu
-        cpu_power_ratio_at_inlet_temp = base_cpu_power_ratio + self.ratio_shift_max_cpu*(ITE_load_pct/100)
-        temp_arr = np.concatenate((self.idle_pwr.reshape(1,-1),
-                            (self.full_load_pwr*cpu_power_ratio_at_inlet_temp).reshape(1,-1)),
-                            axis=0)
-        cpu_power = np.max(temp_arr, axis=0)
+        cpu, fan, gpu, self.v_fan_rack = self.power_and_airflow(
+            inlet_temp, ITE_load_pct, GPU_load_pct, MEMORY_load_pct,
+        )
+        return cpu, fan, gpu
 
-        # GPU power calculation
-        gpu_power = np.zeros_like(cpu_power) if self.has_gpus else np.zeros(1)
-        if self.has_gpus and GPU_load_pct >= 0:
-            # Normalize utilization for log formula
-            x = GPU_load_pct / 100.0
-            # Vectorized calculation of the logarithmic formula
-            alpha = self.gpu_idle_pwr
-            beta = self.gpu_full_load_pwr - self.gpu_idle_pwr
-            gpu_power = alpha + beta * np.log2(1 + x)
+    def power_and_airflow(self, inlet_temp, cpu_pct, gpu_pct, memory_pct):
+        """Evaluate the rack equations without mutating airflow state."""
+        inlet_temp, cpu_pct, gpu_pct, memory_pct = (
+            np.asarray(value)[..., None] for value in (inlet_temp, cpu_pct, gpu_pct, memory_pct)
+        )
+        slope = self.m_cpu if self.physics_mode == "calibrated" else self.m_cpu + 0.05
+        cpu_ratio = slope * inlet_temp + self.c_cpu + self.ratio_shift_max_cpu * (cpu_pct / 100)
+        cpu = np.maximum(self.idle_pwr, self.full_load_pwr * cpu_ratio)
+
+        if self.has_gpus:
+            utilization = np.maximum(0.0, gpu_pct) / 100.0
+            gpu = self.gpu_idle_pwr + (self.gpu_full_load_pwr - self.gpu_idle_pwr) * np.log2(1 + utilization)
+            enabled = gpu_pct >= 0
             if self.physics_mode == "calibrated":
-                gpu_power = np.where(self.gpu_full_load_pwr > 0.0, gpu_power, 0.0)
-                    
-        # IT fan power calculation - respond to the highest heat load
-        # Add heats generated
-        
-        effective_load = (ITE_load_pct + GPU_load_pct + MEMORY_load_pct)/3 if self.has_gpus else (ITE_load_pct + MEMORY_load_pct)/2
-  
-        base_itfan_v_ratio = self.m_itfan*self.m_coefficient*inlet_temp + self.c_itfan*self.c_coefficient
-        
-        # Calculate fan ratio at current inlet temperature
-        itfan_v_ratio_at_inlet_temp = base_itfan_v_ratio + self.ratio_shift_max_itfan*(effective_load/self.it_slope)
-        
-        # Calculate fan power based on ratio
-        itfan_pwr = self.ITFAN_REF_P * (itfan_v_ratio_at_inlet_temp/self.ITFAN_REF_V_RATIO)
-        
-        # Set fan rack velocity for later use
-        self.v_fan_rack = self.IT_FAN_FULL_LOAD_V*itfan_v_ratio_at_inlet_temp
-        
-        # Log fan speed ratio and other relevant values
-        # self.log_thermal_control_data(inlet_temp, itfan_v_ratio_at_inlet_temp, ITE_load_pct, GPU_load_pct, MEMORY_load_pct, 
-                                # np.sum(cpu_power), np.sum(gpu_power), np.sum(itfan_pwr))
-        
-        return np.sum(cpu_power), np.sum(itfan_pwr), np.sum(gpu_power)
+                enabled = enabled & (self.gpu_full_load_pwr > 0.0)
+            gpu = np.where(enabled, gpu, 0.0)
+            effective_load = (cpu_pct + gpu_pct + memory_pct) / 3
+        else:
+            gpu = np.zeros(1)
+            effective_load = (cpu_pct + memory_pct) / 2
+
+        base_fan_ratio = self.m_itfan * self.m_coefficient * inlet_temp + self.c_itfan * self.c_coefficient
+        fan_ratio = base_fan_ratio + self.ratio_shift_max_itfan * (effective_load / self.it_slope)
+        fan = self.ITFAN_REF_P * (fan_ratio / self.ITFAN_REF_V_RATIO)
+        airflow = self.IT_FAN_FULL_LOAD_V * fan_ratio
+        return cpu.sum(axis=-1), fan.sum(axis=-1), gpu.sum(axis=-1), airflow
 
     def get_average_rack_fan_v(self,):
         """Calculate the average fan velocity for each rack
@@ -599,6 +586,22 @@ class DataCenter_ITModel():
         return rackwise_cpu_pwr, rackwise_itfan_pwr, rackwise_memory_pwr, rackwise_gpu_pwr, rackwise_outlet_temp
 
     
+    def sample_calibrated_it_power_w(self, cpu_frac, mem_frac, gpu_frac, setpoint_c):
+        """Batch IT power for the same uniform-rack plant used for execution."""
+        rack = self.racks_list[0]
+        approach = rack.clamp_supply_approach_temp(self.rack_supply_approach_temp_list[0])
+        cpu, fan, _, _ = rack.power_and_airflow(
+            approach + setpoint_c, np.asarray(cpu_frac) * 100,
+            np.asarray(gpu_frac) * 100 if self.has_gpus else 0.0, np.asarray(mem_frac) * 100,
+        )
+        gpu_w = 0.0
+        if self.has_gpus:
+            alpha, peak = getattr(self.DC_ITModel_config, "NVIDIA_V100", [25.0, 250.0])
+            gpu_w = getattr(self.DC_ITModel_config, "total_gpus", 0) * (
+                alpha + (peak - alpha) * np.log2(1.0 + np.maximum(0.0, gpu_frac))
+            )
+        return len(self.racks_list) * (cpu + fan) + gpu_w + 0.07 * self.dc_memory_GB
+
     def total_datacenter_full_load(self,):
         """Calculate the total DC IT power consumption (CPU, GPU, and fan)
         """
@@ -711,12 +714,15 @@ def calculate_chiller_power(max_cooling_cap, load, ambient_temp):
     return power if oper_part_load_rat > 0 else 0
 
 
-def calibrated_hvac_power_w(it_power_w: float, it_rated_w: float, ambient_temp_c: float, wet_bulb_c: float):
+def calibrated_hvac_power_w(
+    it_power_w: float, it_rated_w: float, ambient_temp_c: float, wet_bulb_c: float,
+    crac_setpoint_c: float = 22.0,
+):
     """
     Thermodynamically consistent DC cooling & power-overhead model (First-Law compliant):
       - Q_thermal = P_IT (100% IT electrical power converted to heat)
       - Power distribution / UPS loss: 8% of P_IT
-      - Air-side free-cooling economizer when T_amb <= 10 C blending linearly to full mechanical chiller at T_amb >= 22 C
+      - Air-side economizer blending over the 12 C below the CRAC setpoint
       - Carnot-consistent centrifugal chiller COP degrading with wet-bulb temp + quadratic part-load curve
       - Cooling tower fan rated at 3% of rated IT thermal load, scaling cubically with airflow, plus pumps
 
@@ -725,32 +731,51 @@ def calibrated_hvac_power_w(it_power_w: float, it_rated_w: float, ambient_temp_c
     """
     if it_power_w <= 0.0:
         return 0.0, 0.0, 0.0
+    powers = _calibrated_hvac_power(
+        it_power_w, it_rated_w, ambient_temp_c, wet_bulb_c, crac_setpoint_c,
+        maximum=max, clip=lambda value, low, high: float(np.clip(value, low, high)),
+    )
+    return tuple(float(power) for power in powers)
 
+
+def calibrated_hvac_power_batch_w(it_power_w, it_rated_w, ambient_temp_c, wet_bulb_c, crac_setpoint_c):
+    it_power_w = np.asarray(it_power_w)
+    powers = _calibrated_hvac_power(
+        it_power_w, it_rated_w, ambient_temp_c, wet_bulb_c, crac_setpoint_c,
+        maximum=np.maximum, clip=np.clip,
+    )
+    return tuple(np.where(it_power_w > 0.0, power, 0.0) for power in powers)
+
+
+def _calibrated_hvac_power(
+    it_power_w, it_rated_w, ambient_temp_c, wet_bulb_c, crac_setpoint_c, *, maximum, clip,
+):
     ups_pdu_w = 0.08 * it_power_w
     q_load_w = it_power_w
-    plr = float(np.clip(it_power_w / max(it_rated_w, 1.0), 0.05, 1.0))
+    plr = clip(it_power_w / max(it_rated_w, 1.0), 0.05, 1.0)
 
-    econ_frac = float(np.clip((22.0 - ambient_temp_c) / 12.0, 0.0, 1.0))
+    econ_frac = clip((crac_setpoint_c - ambient_temp_c) / 12.0, 0.0, 1.0)
     mech_frac = 1.0 - econ_frac
 
     econ_fan_w = econ_frac * (0.04 + 0.06 * (plr ** 2.2)) * it_power_w
 
-    t_evap_k = 7.0 + 273.15
-    t_cond_c = max(15.0, wet_bulb_c + 8.0)
-    delta_t_lift = max(8.0, t_cond_c - 7.0)
-    cop_full = float(np.clip(0.50 * (t_evap_k / delta_t_lift), 2.4, 6.5))
+    t_evap_c = clip(7.0 + 0.8 * (crac_setpoint_c - 22.0), 4.0, 14.0)
+    t_evap_k = t_evap_c + 273.15
+    t_cond_c = maximum(15.0, wet_bulb_c + 8.0)
+    delta_t_lift = maximum(6.0, t_cond_c - t_evap_c)
+    cop_full = clip(0.50 * (t_evap_k / delta_t_lift), 2.4, 6.5)
     plr_mult = 0.85 + 0.15 * plr + 0.35 * (plr ** 2)
     cop_eff = cop_full / plr_mult
     chiller_w = mech_frac * (q_load_w / cop_eff)
 
     ct_rated_fan_w = 0.03 * max(it_rated_w, 1.0)
-    ct_approach_scale = float(np.clip(25.0 / max(45.0 - wet_bulb_c, 8.0), 0.4, 2.5))
-    ct_airflow_ratio = float(np.clip(plr * ct_approach_scale, 0.0, 1.25))
+    ct_approach_scale = clip(25.0 / maximum(45.0 - wet_bulb_c, 8.0), 0.4, 2.5)
+    ct_airflow_ratio = clip(plr * ct_approach_scale, 0.0, 1.25)
     ct_fan_w = mech_frac * ct_rated_fan_w * (ct_airflow_ratio ** 3)
     pumps_w = (0.015 + 0.020 * mech_frac) * it_power_w
 
     total_hvac_w = ups_pdu_w + econ_fan_w + chiller_w + ct_fan_w + pumps_w
-    return float(total_hvac_w), float(chiller_w), float(ct_fan_w)
+    return total_hvac_w, chiller_w, ct_fan_w
 
 
 def calculate_HVAC_power(CRAC_setpoint, avg_CRAC_return_temp, ambient_temp, data_center_full_load, DC_Config, ctafr=None):

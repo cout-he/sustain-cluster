@@ -168,6 +168,23 @@ class dc_gymenv(gym.Env):
             return self.normalize(self.raw_curr_state), self.info
         return None, self.info
     
+    def sample_calibrated_power_kw(
+        self, cpu_frac, mem_frac, gpu_frac, setpoint_c, ambient_c, wet_bulb_c,
+    ):
+        """Sample plant IT and total kW without changing the live rack or Gym state."""
+        if self.physics_mode != "calibrated":
+            raise ValueError("Power sampling requires calibrated physics")
+        it_kw = self.dc.sample_calibrated_it_power_w(
+            cpu_frac, mem_frac, gpu_frac, np.asarray(setpoint_c),
+        ) / 1000.0
+        return self.calibrated_total_power_kw(it_kw, setpoint_c, ambient_c, wet_bulb_c), it_kw
+
+    def calibrated_total_power_kw(self, it_kw, setpoint_c, ambient_c, wet_bulb_c):
+        hvac_w, _, _ = DataCenter.calibrated_hvac_power_batch_w(
+            1000.0 * it_kw, self._it_rated_w, ambient_c, wet_bulb_c, setpoint_c,
+        )
+        return it_kw + hvac_w / 1000.0
+
     def step(self, raw_curr_stpt):
         """
         Makes an environment step in`dc_gymenv.
@@ -181,7 +198,7 @@ class dc_gymenv(gym.Env):
             done (bool): A boolean value signaling the if the episode has ended.
             info (dict): A dictionary that containing additional information about the environment state
         """
-        self.raw_curr_stpt = raw_curr_stpt  # Set a fixed CRAC setpoint to 18 C
+        self.raw_curr_stpt = raw_curr_stpt
     
         # Prepare load percentages for all racks
         ITE_load_pct_list = [self.cpu_load_frac*100 for i in range(self.DC_Config.NUM_RACKS)]
@@ -221,6 +238,7 @@ class dc_gymenv(gym.Env):
                 it_rated_w=self._it_rated_w,
                 ambient_temp_c=self.ambient_temp,
                 wet_bulb_c=getattr(self, "wet_bulb", max(-10.0, self.ambient_temp - 4.0)),
+                crac_setpoint_c=self.raw_curr_stpt,
             )
             self.CRAC_Fan_load = 0.0
             self.CT_Cooling_load = ct_w

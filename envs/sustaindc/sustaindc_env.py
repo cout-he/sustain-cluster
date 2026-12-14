@@ -18,6 +18,7 @@ from rl_components.agent_net import ActorNet
 from utils.running_stats import RunningStats # Import RunningStats class
 
 from ..env_config import EnvConfig
+from .continuous_battery import ContinuousBattery, ThermalModel
 
 MAX_WAIT_TIMESTEPS = 4 * 8  # 8 hours, with 15-minute intervals = 32 timesteps
 
@@ -89,6 +90,22 @@ class SustainDC(gym.Env):
         #                           n_vars_energy=n_vars_energy, n_vars_battery=n_vars_battery, queue_max_len=1000)
         self.dc_env, _ = make_dc_env(month=self.month, location=self.location, max_bat_cap_Mw=self.max_bat_cap_Mw, use_ls_cpu_load=True, 
                                              datacenter_capacity_mw=self.datacenter_capacity_mw, dc_config_file=self.dc_config_file, add_cpu_usage=False, total_cores=self.total_cores, total_gpus=self.total_gpus, dc_memory_GB=self.total_mem_GB, physics_mode=self.physics_mode)
+        self.use_mpc_control: bool = env_config.get("use_mpc_control", False)
+        if self.use_mpc_control:
+            if self.physics_mode != "calibrated":
+                raise ValueError("MPC control requires calibrated physics")
+            self.rated_it_kw = self.dc_env._it_rated_w / 1000.0
+            self.thermal_model = ThermalModel(**env_config.get("mpc_thermal", {}))
+            self.zone_temperature_c = self.thermal_model.initial_c
+            from algorithms.lower_convex_mpc import LowerConvexMPC
+
+            self.continuous_battery = ContinuousBattery(self.rated_it_kw)
+            self.lower_mpc = LowerConvexMPC(
+                self.dc_env,
+                self.continuous_battery,
+                self.thermal_model,
+                carbon_price=float(env_config.get("mpc_carbon_price", 0.10)),
+            )
         self.bat_env = make_bat_fwd_env(month=self.month, max_bat_cap_Mwh=self.dc_env.ranges['max_battery_energy_Mwh'], 
                                         max_dc_pw_MW=10, 
                                         dcload_max=10,
@@ -288,6 +305,11 @@ class SustainDC(gym.Env):
         self.current_time_task = 0
         
         
+        if self.use_mpc_control:
+            self.zone_temperature_c = self.thermal_model.initial_c
+            self.continuous_battery.reset()
+            self.lower_mpc.recent_loads = None
+
         # Reset HVAC setpoint state
         self.current_crac_setpoint = DEFAULT_HVAC_SETPOINT
 
@@ -425,7 +447,10 @@ class SustainDC(gym.Env):
         self._update_environments(cpu_workload, gpu_workload, mem_util, temp, wet_bulb, ci_i_denorm, ci_i_future, day, hour)
 
         # **5. Execute IT/HVAC physics and battery step for timestep t**
-        self._perform_actions(action_dict)
+        if self.use_mpc_control:
+            self._perform_mpc_actions(ci_i_denorm, price_i)
+        else:
+            self._perform_actions(action_dict)
 
         # Update the self.infos dictionary for timestep t
         self.infos = {
@@ -495,6 +520,41 @@ class SustainDC(gym.Env):
         obs = self._populate_observation_dict()
         return obs, rew, terminateds, truncateds, self.infos
 
+
+    def _perform_mpc_actions(self, ci_g_per_kwh, price_usd_per_mwh):
+        solution, elapsed_ms, solve_ms = self.lower_mpc.control(self)
+        setpoint = float(np.clip(solution.setpoint_c[0], 18.0, 26.5))
+        _, _, self.dc_terminated, self.dc_truncated, self.dc_info = self.dc_env.step(setpoint)
+        self.current_crac_setpoint = setpoint
+        self.zone_temperature_c = self.thermal_model.advance(
+            self.zone_temperature_c, setpoint, self.dc_info["dc_ITE_total_power_kW"], self.rated_it_kw,
+        )
+        self.dc_info.update({
+            "dc_zone_temperature_c": self.zone_temperature_c,
+            "dc_mpc_predicted_zone_c": float(solution.zone_c[0]),
+            "dc_mpc_thermal_slack_c": float(solution.thermal_slack_c[0]),
+            "dc_mpc_shadow_price_usd_per_kwh_it": solution.shadow_price,
+            "dc_mpc_thermal_sensitivity": solution.thermal_sensitivity,
+            "dc_mpc_control_ms": elapsed_ms,
+            "dc_mpc_solve_ms": solve_ms,
+        })
+        battery = self.continuous_battery
+        charge = float(solution.charge_kw[0])
+        discharge = float(solution.discharge_kw[0])
+        flow = battery.step(charge if charge > 1e-7 else 0.0, discharge if discharge > 1e-7 else 0.0,
+                            self.dc_info["dc_total_power_kW"])
+        grid_kwh = flow.grid_kw * battery.timestep_h
+        self.bat_info = {
+            "bat_total_energy_with_battery_KWh": grid_kwh,
+            "bat_avg_CI": ci_g_per_kwh,
+            "bat_soc": battery.soc,
+            "bat_grid_power_kw": flow.grid_kw,
+            "bat_charge_kw": flow.charge_kw,
+            "bat_discharge_kw": flow.discharge_kw,
+            "bat_degradation_usd": flow.degradation_usd,
+            "bat_electricity_cost_usd": grid_kwh * price_usd_per_mwh / 1000.0,
+            "bat_carbon_kg": grid_kwh * ci_g_per_kwh / 1000.0,
+        }
 
     def _perform_actions(self, action_dict):
         """

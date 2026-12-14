@@ -65,3 +65,8 @@ consolidate_code_src.py
 !checkpoints/train_multiaction_nodefer_20250527_212105/best_eval_checkpoint.pth
 !checkpoints/train_single_action_enable_defer_20250527_222926/best_eval_checkpoint.pth
 !checkpoints/train_single_action_disable_defer_20250527_223002/best_eval_checkpoint.pth
+
+# Office temporary lock files & local reference PDFs
+~$*
+论文/
+研究思路/分层调度参考文献/
