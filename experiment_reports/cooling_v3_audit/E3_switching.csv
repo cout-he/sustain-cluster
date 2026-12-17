@@ -1,0 +1,7 @@
+model,on_steps,off_to_on,reference_crossings,crossing_error_pct
+affine,1506,65,172,15.742368
+pwl10,1543,59,127,97.533677
+pwl20,1550,55,121,99.097030
+pwl40,1555,54,124,99.487980
+pwl5,1509,65,119,92.992239
+split10,1262,430,789,37.464664

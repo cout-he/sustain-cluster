@@ -59,6 +59,10 @@ def parse_args():
     parser.add_argument("--max-tasks-per-sample", type=int, default=4)
     parser.add_argument("--carbon-price", type=float, default=0.30)
     parser.add_argument("--physics-mode", choices=["calibrated", "cooling_v3"], default="calibrated")
+    parser.add_argument("--audit-split", action="store_true",
+                        help="Only at sampled states, compare first-step regime LPs. Keep the routing trace fixed.")
+    parser.add_argument("--compare-affine", action="store_true",
+                        help="Add 16-step shadow prices from a least-squares HVAC line on the same states.")
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--output-csv", type=str, default="experiment_reports/v3_sp_physical_accuracy.csv")
     return parser.parse_args()
@@ -66,6 +70,19 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.compare_affine and args.physics_mode != "cooling_v3":
+        raise ValueError("--compare-affine requires cooling_v3")
+    if args.audit_split and (args.physics_mode != "cooling_v3" or
+                             args.output_csv == "experiment_reports/v3_sp_physical_accuracy.csv"):
+        raise ValueError("--audit-split requires cooling_v3 and an explicit output path")
+
+    def sample_solve(dc, fc, delta=None):
+        args0 = (fc, dc.zone_temperature_c, dc.continuous_battery.energy_kwh)
+        if args.audit_split:
+            from algorithms.cooling_mpc import solve_cooling
+            return solve_cooling(dc.lower_mpc, *args0, 0., delta, power_model="split")
+        return dc.lower_mpc.solve(*args0, it_delta_kw=delta)
+
     if args.physics_mode == "cooling_v3" and args.output_csv == "experiment_reports/v3_sp_physical_accuracy.csv":
         args.output_csv = "experiment_reports/cooling_v3_shadow.csv"
     env = HierarchicalClusterEnv(
@@ -101,7 +118,7 @@ def main():
                 saved_recent = None if dc.lower_mpc.recent_loads is None else dc.lower_mpc.recent_loads.copy()
                 fc = dc.lower_mpc.forecast(dc)
                 dc.lower_mpc.recent_loads = saved_recent
-                sol = dc.lower_mpc.solve(fc, dc.zone_temperature_c, dc.continuous_battery.energy_kwh)
+                sol = sample_solve(dc, fc)
                 base_fc.append(fc)
                 base_sol.append(sol)
 
@@ -109,6 +126,12 @@ def main():
             if replay:
                 baseline = [replay_cost(dc, fc, sol, np.zeros(MPC_HORIZON))
                             for dc, fc, sol in zip(env.dcs, base_fc, base_sol)]
+            if args.compare_affine:
+                from algorithms.cooling_mpc import solve_cooling
+                affine_sp = np.array([solve_cooling(
+                    dc.lower_mpc, fc, dc.zone_temperature_c, dc.continuous_battery.energy_kwh,
+                    0., None, power_model="affine").shadow_price_trajectory
+                    for dc, fc in zip(env.dcs, base_fc)])
             for task in picked:
                 origin_idx = env.dc_id_to_idx[task.origin_dc_id]
                 bw = float(task.bandwidth_gb)
@@ -141,9 +164,7 @@ def main():
 
                 for j, dc in enumerate(env.dcs):
                     delta_kw_vec = it_kw_vec[j] * overlap[j]
-                    sol_pert = dc.lower_mpc.solve(
-                        base_fc[j], dc.zone_temperature_c, dc.continuous_battery.energy_kwh, it_delta_kw=delta_kw_vec,
-                    )
+                    sol_pert = sample_solve(dc, base_fc[j], delta_kw_vec)
                     true_it_cost[j] = float(sol_pert.objective_usd - base_sol[j].objective_usd)
 
                     if replay:
@@ -166,13 +187,16 @@ def main():
                 best_true_dc = int(np.argmin(true_tot))
                 is_long = int(dur_min >= 120.0)
 
-                for m_name, est_it in (
+                methods = [
                     ("M1_Nominal_Grid_Price", m1_it),
                     ("M2_Nominal_x_FixedPUE", m2_it),
                     ("M3_Direct_UPS_PDU" if replay else "M3_Nominal_x_Dynamic_mPUE", m3_it),
                     ("M4_SingleStep_KKT_SP_v2", m4_it),
                     ("M5_MultiPeriod_16Step_KKT_SP_v3", m5_it),
-                ):
+                ]
+                if args.compare_affine:
+                    methods.append(("M6_Affine_16Step", it_kw_vec * env.dt_h * (overlap*affine_sp).sum(axis=1)))
+                for m_name, est_it in methods:
                     est_tot = tx_total + est_it
                     pick_dc = int(np.argmin(est_tot))
                     rho = float(spearmanr(true_tot, est_tot).statistic)
@@ -217,6 +241,7 @@ def main():
             summary_rows.append({
                 "Subset": subset_name,
                 "Physics_Mode": args.physics_mode,
+                **({"Audit_Power_Model": "split10"} if args.audit_split else {}),
                 **({
                     "Replay_MAE_USD": grp["Replay_MAE"].mean(),
                     "Replay_Top1_Pct": 100 * grp["Replay_Top1"].mean(),

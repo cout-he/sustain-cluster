@@ -6,7 +6,16 @@ from scipy.sparse import csr_matrix
 from algorithms.lower_convex_mpc import MPCSolution
 
 
-def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw):
+def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw,
+                  *, power_model="default", first_band=None):
+    """Optional audit models leave the production control path unchanged.
+
+    'affine' fits a separate line to each weather-dependent physical curve.
+    'split' enumerates the first interval's cycling/normal regimes. Later
+    intervals retain the normal LP forecast. Each candidate is still an LP.
+    """
+    if power_model not in ("default", "affine", "split"):
+        raise ValueError(power_model)
     plant, battery, h = mpc.plant.cooling, mpc.battery, mpc.horizon
     dt = battery.timestep_h
     if dt != plant.dt:
@@ -26,6 +35,13 @@ def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw):
     eqpt = plant.equipment(forecast.wet_bulb_c)
     limits = plant.limit(eqpt)
     cap, _, wse = eqpt
+    if power_model == "split" and wse[0] < 1 and effective[0] > 0:
+        cutoff = min(limits[0], plant.min_plr * cap[0] / (1 - wse[0]))
+        if first_band is None:
+            alternatives = [solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw,
+                                          it_delta_kw, power_model="split", first_band=band)
+                            for band in (["low", "high"] if cutoff < limits[0] else ["low"])]
+            return min(alternatives, key=lambda s: s.objective_usd)
 
     grid, charge, discharge, soc, air, mass, q, power, slack = range(9)
     ix = np.arange(h * 9).reshape(h, 9)
@@ -75,14 +91,24 @@ def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw):
     ref = np.clip(base + plant.crah_kw, 1e-6, limits)
     low = (wse < 1) & (ref * (1 - wse) < plant.min_plr * cap)
     affine = (effective <= 0) | low
+    if power_model == "affine":
+        affine[:] = True
+    if first_band is not None:
+        # The low branch interpolates the *cycling* curve including auxiliaries.
+        affine[0] = first_band == "low"
+        bounds[ix[0, q]] = (0, cutoff) if affine[0] else (cutoff, limits[0])
+        ref[0] = cutoff
     if affine.any():
         sel = ix[affine]
         extra = np.zeros((len(sel), ix.size))
         extra[np.arange(len(sel)), sel[:, power]] = 1
         slope = (plant.power(ref, eqpt)[0] - plant.crah_kw) / ref
+        intercept = np.full(h, plant.crah_kw)
+        if power_model == "affine":
+            slope, intercept = fit_affine(plant, eqpt)
         extra[np.arange(len(sel)), sel[:, q]] = -slope[affine]
         A = np.vstack((A, extra))
-        b = np.r_[b, np.full(len(sel), plant.crah_kw)]
+        b = np.r_[b, intercept[affine]]
 
     seg, steps = np.nonzero(np.broadcast_to(~affine, slopes.shape))
     # Check all minute samples within each interval (endpoints above).
@@ -147,3 +173,12 @@ def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw):
         shadow_price_trajectory=shadow, power_dual_trajectory=direct,
         thermal_sensitivity_trajectory=heat, marginal_pue_trajectory=factor,
         cooling_kw=x[:, q], hvac_kw=x[:, power], server_mass_c=x[:, mass])
+
+
+def fit_affine(plant, eqpt):
+    """Least-squares baseline, with no information from the optimized schedule."""
+    x = np.linspace(0, 1, 101)[:, None] * np.atleast_1d(plant.limit(eqpt))
+    y = plant.power(x, eqpt)[0]
+    dx = x - x.mean(axis=0)
+    slope = (dx * (y - y.mean(axis=0))).sum(axis=0) / (dx**2).sum(axis=0)
+    return slope, y.mean(axis=0) - slope*x.mean(axis=0)
