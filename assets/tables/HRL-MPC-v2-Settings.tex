@@ -1,0 +1,51 @@
+% Compile as a standalone article, or copy the table* environment into a manuscript.
+% No extra packages required. The table is intended for a two-column span.
+\documentclass[10pt]{article}
+\setlength{\textwidth}{180mm}
+\setlength{\oddsidemargin}{0pt}
+\pagestyle{empty}
+\begin{document}
+\begin{table*}[t]
+\centering
+\caption{Experimental settings and PPO hyperparameters for HRL-MPC Full v2}
+\label{tab:hrl-mpc-config}
+\small
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+\noalign{\hrule height 0.9pt\vskip 2pt}
+\textbf{Category} & \textbf{Parameter} & \textbf{Setting} \\
+\noalign{\vskip 2pt\hrule height 0.45pt}
+\noalign{\vskip 3pt}
+\textit{Simulation} & Episode window & 7 days starting 1 Aug 2023 at 05:00 UTC \\
+ & Time steps and random seed & 672 steps $\times$ 15 min, seed 123 \\
+ & Cluster and workload & 5 heterogeneous sites, 5$\times$ load, 94,010 tasks per episode \\
+\noalign{\vskip 3pt}
+\textit{Site control} & MPC horizon & 16 steps (4 h) \\
+ & Temperature limits & 27.0 $^{\circ}$C (physical), 26.5 $^{\circ}$C (MPC) \\
+\noalign{\vskip 3pt}
+\textit{Costs} & Carbon price and SLA penalty & USD 0.30 per kg CO$_2$ and USD 10 per SLA violation \\
+ & Battery degradation & USD 0.025 per kWh \\
+\noalign{\vskip 3pt}
+\textit{Networks} & MLP widths (actor, critic) & 89 $\rightarrow$ 128 $\rightarrow$ 128 $\rightarrow$ 6,  65 $\rightarrow$ 128 $\rightarrow$ 128 $\rightarrow$ 1 \\
+ & Activation and initialization & tanh and orthogonal initialization \\
+\noalign{\vskip 3pt}
+\textit{PPO training} & Adam learning rate & Linear decay from $10^{-3}$ with a lower bound of $5 \times 10^{-5}$ \\
+ & Training budget & 60 episodes, up to 8 epochs per update \\
+ & Minibatch and gradient clipping & 64 time steps, maximum gradient norm 0.5 \\
+ & Discount factor $\gamma$ and GAE $\lambda$ & 0.99 and 0.95 \\
+ & Clip ratio and entropy coefficient & 0.2 and 0.002 \\
+ & KL target and early stopping & Target 0.05, stop above 0.075 \\
+ & Reward scaling & Negative step cost divided by 800 \\
+ & Task credit weight $w$ & 0.70 (Full v2), 0 (Mask-Only) \\
+\noalign{\vskip 3pt}
+\textit{Evaluation} & Deterministic evaluation & Episodes 1, 5, 10, $\ldots$, 60 \\
+ & Selection criterion & Lowest total cost on the seven-day training window \\
+\noalign{\vskip 2pt\hrule height 0.9pt}
+\end{tabular*}
+\par\smallskip
+\begin{minipage}{\linewidth}
+\footnotesize\textit{Note.} The actor and critic used separate Adam optimizers. The learning rate at episode 60 was $6.58 \times 10^{-5}$. Rollouts and PPO updates took 35.3 min in total for Full v2, excluding evaluation and checkpointing.
+\end{minipage}
+\end{table*}
+\end{document}

@@ -62,6 +62,7 @@ class PPOConfig:
     minibatch_steps: int = 64
     target_kl: Optional[float] = 0.05
     task_credit_weight: float = 0.70
+    center_task_advantage: bool = True
 
 
 class FastNumpyActor:
@@ -84,13 +85,13 @@ class FastNumpyActor:
         h = np.tanh(h @ self.w2 + self.b2)
         return h @ self.w3 + self.b3
 
-    def act(
+    def act_with_probs(
         self,
         obs: np.ndarray,
         rng: np.random.Generator,
         deterministic: bool = False,
         mask: Optional[np.ndarray] = None,
-    ) -> Tuple[int, float]:
+    ) -> Tuple[int, float, np.ndarray]:
         z = self.logits(obs).astype(np.float64, copy=True)
         if mask is not None and np.any(mask):
             z = np.where(mask, z, MASK_NEG_INF)
@@ -108,6 +109,16 @@ class FastNumpyActor:
             cdf[-1] = 1.0
             action = int(np.searchsorted(cdf, rng.random()))
         log_prob = float(z_shift[action] - np.log(sum_exp))
+        return action, log_prob, probs
+
+    def act(
+        self,
+        obs: np.ndarray,
+        rng: np.random.Generator,
+        deterministic: bool = False,
+        mask: Optional[np.ndarray] = None,
+    ) -> Tuple[int, float]:
+        action, log_prob, _ = self.act_with_probs(obs, rng, deterministic=deterministic, mask=mask)
         return action, log_prob
 
 
@@ -225,6 +236,7 @@ class HRLMPCPPOAgent:
         env,
         *,
         seed: Optional[int] = None,
+        start_utc: Optional[str] = None,
         deterministic: bool = False,
         collect_buffer: bool = True,
     ) -> Tuple[Optional[StepRolloutBuffer], dict]:
@@ -232,7 +244,7 @@ class HRLMPCPPOAgent:
         self.fast_actor.sync_from(self.actor)
         buffer = StepRolloutBuffer(self.actor_obs_dim, self.critic_obs_dim, self.act_dim) if collect_buffer else None
 
-        ctx = env.reset(seed=seed)
+        ctx = env.reset(seed=seed) if start_utc is None else env.reset(seed=seed, start_utc=start_utc)
         done = False
         episode_return = 0.0
 
@@ -249,9 +261,13 @@ class HRLMPCPPOAgent:
 
             for t_pos, task in enumerate(decision_tasks):
                 obs_i, mask_i, dc_costs_i = env.build_task_obs_and_mask(task, ctx)
-                act_i, logp_i = self.fast_actor.act(obs_i, self.rng, deterministic=deterministic, mask=mask_i)
+                act_i, logp_i, probs_i = self.fast_actor.act_with_probs(
+                    obs_i, self.rng, deterministic=deterministic, mask=mask_i,
+                )
                 if collect_buffer:
-                    env.record_task_decision(task, act_i, ctx, step_idx, t_pos, mask_i, dc_costs_i)
+                    env.record_task_decision(
+                        task, act_i, ctx, step_idx, t_pos, mask_i, dc_costs_i, action_probs=probs_i,
+                    )
                     task_obs_list.append(obs_i)
                     task_mask_list.append(mask_i)
                     task_logp_list.append(logp_i)
@@ -315,15 +331,21 @@ class HRLMPCPPOAgent:
 
         flat = np.concatenate(non_empty, axis=0)
         flat_clipped = np.clip(flat, -20.0, 20.0)
-        mean_life = float(np.mean(flat_clipped))
-        std_life = max(float(np.std(flat_clipped)), 0.25)
+        if self.config.center_task_advantage:
+            center_val = float(np.mean(flat_clipped))
+            scale_val = max(float(np.std(flat_clipped)), 0.25)
+        else:
+            # Incremental counterfactual credit is already zero-mean centered at state baseline b(s_{t,i}).
+            # Scale by RMS without global mean shift so immediate optimal routing is never shifted negative.
+            center_val = 0.0
+            scale_val = max(float(np.sqrt(np.mean(flat_clipped ** 2))), 0.25)
 
         combined: List[np.ndarray] = []
         for t, life_arr in enumerate(buffer.step_task_life_advs):
             if life_arr.size == 0:
                 combined.append(np.empty((0,), dtype=np.float32))
             else:
-                norm_life = np.clip((np.clip(life_arr, -20.0, 20.0) - mean_life) / std_life, -5.0, 5.0)
+                norm_life = np.clip((np.clip(life_arr, -20.0, 20.0) - center_val) / scale_val, -5.0, 5.0)
                 combined.append((w * norm_life + (1.0 - w) * step_advantages[t]).astype(np.float32))
         return combined
 

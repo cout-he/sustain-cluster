@@ -534,6 +534,11 @@ class SustainDC(gym.Env):
             "dc_mpc_predicted_zone_c": float(solution.zone_c[0]),
             "dc_mpc_thermal_slack_c": float(solution.thermal_slack_c[0]),
             "dc_mpc_shadow_price_usd_per_kwh_it": solution.shadow_price,
+            "dc_mpc_shadow_price_traj_usd_per_kwh_it": (
+                solution.shadow_price_trajectory.copy()
+                if solution.shadow_price_trajectory is not None
+                else np.full(16, solution.shadow_price, dtype=np.float64)
+            ),
             "dc_mpc_thermal_sensitivity": solution.thermal_sensitivity,
             "dc_mpc_control_ms": elapsed_ms,
             "dc_mpc_solve_ms": solve_ms,

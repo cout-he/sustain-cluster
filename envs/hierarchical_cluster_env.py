@@ -1,9 +1,10 @@
 """Hierarchical cluster environment coupling upper-layer task RL with lower-layer convex MPC."""
 
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -17,12 +18,11 @@ from utils.transmission_region_mapper import map_location_to_region
 ROOT = Path(__file__).resolve().parents[1]
 SLA_CAUSES = ("transit_only", "queue_only", "transit_dom_mixed", "queue_dom_mixed", "joint_compound")
 TX_KWH_PER_GB = 0.06  # Matches DatacenterClusterManager transmission intensity
+MPC_HORIZON = 16
 
 
-def classify_sla_cause(task) -> str:
-    """Classify SLA violation root cause for a finished task (aligned with Phase A diagnostics)."""
-    if getattr(task, "_hrl_was_deferred", False):
-        return "explicit_defer"
+def classify_physical_sla_subcause(task) -> str:
+    """Physical post-routing SLA root cause (independent of prior explicit defer)."""
     transit_min = (task.queue_arrival_time - task.arrival_time).total_seconds() / 60.0
     queue_min = (task.start_time - task.queue_arrival_time).total_seconds() / 60.0
     slack_min = (task.sla_deadline - task.arrival_time).total_seconds() / 60.0 - task.duration
@@ -37,12 +37,23 @@ def classify_sla_cause(task) -> str:
     return "joint_compound"
 
 
+def classify_sla_cause(task) -> str:
+    """Classify SLA violation root cause for a finished task (aligned with Phase A diagnostics)."""
+    if getattr(task, "_hrl_was_deferred", False):
+        return "explicit_defer"
+    return classify_physical_sla_subcause(task)
+
+
 class HierarchicalClusterEnv:
     """
     Step-aligned multi-task environment for Upper-Layer PPO + Lower-Layer Convex MPC.
 
-    Supports both v1 (unmasked step-level reward) and v2 (capacity/deadline feasibility
-    mask + bidirectional KKT shadow-price task lifecycle credit decomposition).
+    Supports:
+      - v1: unmasked step-level reward
+      - v2: capacity/deadline feasibility mask + single-step lifecycle KKT credit decomposition
+      - v3: 16-step multi-period KKT shadow-price trajectory integration, orthogonal forward/backward
+            shadow-price switches, telescoping incremental counterfactual task credit, dynamic SLA
+            risk-aware deferral mask, multi-window train/val/test separation, and forecast noise.
     """
 
     def __init__(
@@ -51,14 +62,24 @@ class HierarchicalClusterEnv:
         dc_configs: Optional[List[dict]] = None,
         *,
         start_utc: str = "2023-08-01 05:00:00",
+        start_windows_utc: Optional[Sequence[str]] = None,
         duration_days: Optional[int] = None,
         use_lower_mpc: bool = True,
         use_shadow_price: bool = True,
+        use_state_sp: Optional[bool] = None,
+        use_credit_sp: Optional[bool] = None,
+        keep_phys_state_without_sp: bool = False,
+        use_multi_period_sp: bool = False,
+        credit_mode: str = "lifecycle",
+        use_dynamic_sla_mask: bool = False,
         use_feasibility_mask: bool = True,
         carbon_price_usd_per_kg: float = 0.30,
         sla_penalty_usd: float = 10.0,
         reward_scale: float = 800.0,
         disable_defer_action: bool = False,
+        forecast_noise_std: float = 0.0,
+        defer_hold_rate: float = 0.01,
+        defer_risk_coef: float = 0.25,
         seed: int = 123,
     ):
         if sim_config is None:
@@ -66,23 +87,45 @@ class HierarchicalClusterEnv:
         if dc_configs is None:
             dc_configs = load_yaml(ROOT / "configs/env/datacenters.yaml")["datacenters"]
 
+        if credit_mode not in ("lifecycle", "incremental"):
+            raise ValueError(f"Unsupported credit_mode: {credit_mode}")
+
         self.sim_config = dict(sim_config)
         self.use_lower_mpc = bool(use_lower_mpc)
         self.use_shadow_price = bool(use_shadow_price)
+        self.use_state_sp = bool(self.use_shadow_price if use_state_sp is None else use_state_sp)
+        self.use_credit_sp = bool(self.use_shadow_price if use_credit_sp is None else use_credit_sp)
+        self.keep_phys_state_without_sp = bool(keep_phys_state_without_sp)
+        self.use_multi_period_sp = bool(use_multi_period_sp)
+        self.credit_mode = str(credit_mode)
+        self.use_dynamic_sla_mask = bool(use_dynamic_sla_mask)
         self.use_feasibility_mask = bool(use_feasibility_mask)
         self.carbon_price = float(carbon_price_usd_per_kg)
         self.sla_penalty_usd = float(sla_penalty_usd)
         self.reward_scale = float(reward_scale)
         self.disable_defer_action = bool(disable_defer_action)
+        self.forecast_noise_std = max(0.0, float(forecast_noise_std))
+        self.defer_hold_rate = float(defer_hold_rate)
+        self.defer_risk_coef = float(defer_risk_coef)
         self.base_seed = int(seed)
+        self._noise_rng = np.random.default_rng(self.base_seed + 7919)
 
-        self.start_utc = pd.Timestamp(start_utc, tz="UTC")
+        if start_windows_utc:
+            self.start_windows = [pd.Timestamp(ts, tz="UTC") for ts in start_windows_utc]
+        else:
+            self.start_windows = [pd.Timestamp(start_utc, tz="UTC")]
+        self._window_cursor = 0
+        self.start_utc = self.start_windows[0]
+
         days = int(duration_days if duration_days is not None else self.sim_config["duration_days"])
+        self.duration_days = days
         self.timestep_min = int(self.sim_config["timestep_minutes"])
         self.step_delta = pd.Timedelta(minutes=self.timestep_min)
         self.dt_h = self.step_delta.total_seconds() / 3600.0
         self.max_steps = days * 24 * 60 // self.timestep_min
         self.end_utc = self.start_utc + self.max_steps * self.step_delta
+        self._horizon_slots = np.arange(MPC_HORIZON, dtype=np.float64)
+        self._horizon_noise_scale = np.sqrt(self._horizon_slots / float(MPC_HORIZON))
 
         site_configs = [
             dict(
@@ -117,6 +160,9 @@ class HierarchicalClusterEnv:
         self.dc_id_to_idx = {dc.dc_id: idx for idx, dc in enumerate(self.dcs)}
         self.dc_id_to_name = {dc.dc_id: name for name, dc in zip(self.dc_names, self.dcs)}
 
+        if self.use_lower_mpc and self.forecast_noise_std > 0.0:
+            self._attach_noisy_mpc_forecasts()
+
         self.total_cores = np.array([dc.total_cores for dc in self.dcs], dtype=np.float64)
         self.total_gpus = np.array([dc.total_gpus for dc in self.dcs], dtype=np.float64)
         self.total_mem = np.array([dc.total_mem_GB for dc in self.dcs], dtype=np.float64)
@@ -127,12 +173,12 @@ class HierarchicalClusterEnv:
         self._calibrate_task_power_slopes()
 
         # Observation / action dimensions
-        # Actor input per task: 4 time + (N_dc origin one-hot + 5 task) + 15 * N_dc
-        # (13 v1 per-DC features + 2 v2 task-aware physical features: can_fit_now, rel_excess_shadow_cost)
+        # v2: per_dc_actor_dim = 15 (actor_obs_dim = 89 for 5 DCs)
+        # v3 (use_multi_period_sp=True): per_dc_actor_dim = 16 (+1 temporal defer saving feature -> 94 for 5 DCs)
         self.task_feat_dim = self.num_dcs + 5
-        self.per_dc_actor_dim = 15
+        self.per_dc_actor_dim = 16 if self.use_multi_period_sp else 15
         self.actor_obs_dim = 4 + self.task_feat_dim + self.per_dc_actor_dim * self.num_dcs
-        # Critic step-level input: 4 time + 6 batch summary + 11 * N_dc (no per-task TX)
+        # Critic step-level input: 4 time + 6 batch summary + 11 * N_dc (65 for 5 DCs)
         self.per_dc_critic_dim = 11
         self.critic_obs_dim = 4 + 6 + self.per_dc_critic_dim * self.num_dcs
         self.act_dim = self.num_dcs if self.disable_defer_action else self.num_dcs + 1
@@ -143,9 +189,38 @@ class HierarchicalClusterEnv:
         self.deferred_tasks: list = []
         self.current_tasks: list = []
         self.last_shadow_price = np.zeros(self.num_dcs, dtype=np.float64)
+        self.last_shadow_price_traj = np.zeros((self.num_dcs, MPC_HORIZON), dtype=np.float64)
         self.last_soc = np.full(self.num_dcs, 0.5, dtype=np.float64)
         self.last_zone_temp = np.full(self.num_dcs, self.thermal.initial_c, dtype=np.float64)
         self._init_episode_trackers()
+
+    def _attach_noisy_mpc_forecasts(self) -> None:
+        """Wrap each site's LowerConvexMPC.forecast to inject realistic causal horizon noise."""
+        for dc in self.dcs:
+            mpc = dc.lower_mpc
+            base_forecast_fn = mpc.forecast
+
+            def _noisy_forecast(site, _base=base_forecast_fn):
+                fc = _base(site)
+                if self.forecast_noise_std <= 0.0:
+                    return fc
+                scale = self.forecast_noise_std * self._horizon_noise_scale
+                p_mult = np.clip(1.0 + self._noise_rng.normal(0.0, scale), 0.25, 2.5)
+                c_mult = np.clip(1.0 + self._noise_rng.normal(0.0, scale), 0.25, 2.5)
+                t_err = self._noise_rng.normal(0.0, 2.5 * scale)
+                p_noisy = np.maximum(1e-4, fc.price_usd_per_kwh * p_mult)
+                c_noisy = np.maximum(0.0, fc.carbon_kg_per_kwh * c_mult)
+                amb_noisy = fc.ambient_c + t_err
+                wb_noisy = np.minimum(amb_noisy - 0.5, fc.wet_bulb_c + 0.8 * t_err)
+                return replace(
+                    fc,
+                    price_usd_per_kwh=p_noisy,
+                    carbon_kg_per_kwh=c_noisy,
+                    ambient_c=amb_noisy,
+                    wet_bulb_c=wb_noisy,
+                )
+
+            mpc.forecast = _noisy_forecast
 
     def _precompute_tx_tables(self):
         n = self.num_dcs
@@ -215,6 +290,7 @@ class HierarchicalClusterEnv:
     def _init_episode_trackers(self):
         self.totals = Counter()
         self.sla_causes = Counter()
+        self.deferred_phys_causes = Counter()
         self.deferred_unique_ids = set()
         self.zone_temperatures: List[float] = []
         self.setpoints: List[float] = []
@@ -233,8 +309,19 @@ class HierarchicalClusterEnv:
             else 0.0
         )
 
-    def reset(self, seed: Optional[int] = None) -> dict:
+    def reset(self, seed: Optional[int] = None, start_utc: Optional[str] = None) -> dict:
         ep_seed = self.base_seed if seed is None else int(seed)
+        if start_utc is not None:
+            self.start_utc = pd.Timestamp(start_utc, tz="UTC")
+        elif len(self.start_windows) > 1:
+            self.start_utc = self.start_windows[self._window_cursor % len(self.start_windows)]
+            self._window_cursor += 1
+        else:
+            self.start_utc = self.start_windows[0]
+
+        self.end_utc = self.start_utc + self.max_steps * self.step_delta
+        self._noise_rng = np.random.default_rng(ep_seed + 7919 + self._window_cursor)
+
         self.cluster.reset(
             seed=ep_seed,
             init_year=self.start_utc.year,
@@ -246,13 +333,25 @@ class HierarchicalClusterEnv:
         self.deferred_tasks.clear()
         self._init_episode_trackers()
 
-        # Initialize lower-layer feedback cleanly from step-0 prices/CI
+        offsets = np.arange(MPC_HORIZON)
         for idx, dc in enumerate(self.dcs):
-            price_kwh = dc.price_manager.get_current_price() / 1000.0
-            ci_kg = dc.ci_manager.get_current_ci() / 1000.0
-            self.last_shadow_price[idx] = (price_kwh + self.carbon_price * ci_kg) * 1.25
             self.last_soc[idx] = dc.continuous_battery.soc if self.use_lower_mpc else 0.5
             self.last_zone_temp[idx] = self.thermal.initial_c
+            pm, cm = dc.price_manager, dc.ci_manager
+            p_win = pm.prices[(pm.index + offsets) % len(pm.prices)] / 1000.0
+            c_win = cm.carbon_smooth[(cm.time_step + offsets) % len(cm.carbon_smooth)] / 1000.0
+            nom_traj = (p_win + self.carbon_price * c_win) * 1.25
+
+            if self.use_lower_mpc and self.use_multi_period_sp:
+                saved_recent = None if dc.lower_mpc.recent_loads is None else dc.lower_mpc.recent_loads.copy()
+                fc0 = dc.lower_mpc.forecast(dc)
+                dc.lower_mpc.recent_loads = saved_recent
+                sol0 = dc.lower_mpc.solve(fc0, self.thermal.initial_c, dc.continuous_battery.energy_kwh)
+                self.last_shadow_price_traj[idx] = sol0.shadow_price_trajectory.copy()
+                self.last_shadow_price[idx] = float(sol0.shadow_price_trajectory[0])
+            else:
+                self.last_shadow_price_traj[idx] = nom_traj
+                self.last_shadow_price[idx] = float(nom_traj[0])
 
         self._load_tasks_for_current_step()
         return self.get_step_context()
@@ -269,6 +368,7 @@ class HierarchicalClusterEnv:
             self.task_records[uid] = {
                 "baseline_cost_usd": None,
                 "dispatch_cost_usd": None,
+                "forced_cost_usd": None,
                 "sla_violated": False,
                 "decisions": [],
             }
@@ -285,40 +385,62 @@ class HierarchicalClusterEnv:
             np.cos(2.0 * np.pi * day_of_year / 365.25),
         ], dtype=np.float32)
 
-    def _dc_env_and_feedback_features(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _dc_env_and_feedback_features(
+        self,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
         Return:
-          env_feat:       [N_dc, 4]  (price, ci, delta_4h_price, delta_4h_ci)
-          fb_feat:        [N_dc, 3]  (shadow_price, soc, thermal_margin) -- zeroed if use_shadow_price=False
-          ci_kg:          [N_dc]     current carbon intensity (kgCO2/kWh)
-          nominal_price:  [N_dc]     current nominal price + carbon_price * ci (USD/kWh)
+          env_feat:           [N_dc, 4]   (price, ci, delta_4h_price, delta_4h_ci)
+          fb_feat:            [N_dc, 3]   (shadow_price, soc, thermal_margin)
+          ci_kg:              [N_dc]      current carbon intensity (kgCO2/kWh)
+          nominal_price:      [N_dc]      current nominal price + carbon_price * ci (USD/kWh)
+          nominal_price_traj: [N_dc, 16]  4h nominal effective price trajectory (USD/kWh)
         """
         env_feat = np.zeros((self.num_dcs, 4), dtype=np.float32)
         fb_feat = np.zeros((self.num_dcs, 3), dtype=np.float32)
         ci_kg = np.zeros(self.num_dcs, dtype=np.float64)
         nominal_price = np.zeros(self.num_dcs, dtype=np.float64)
-        offsets = np.arange(16)
+        nominal_price_traj = np.zeros((self.num_dcs, MPC_HORIZON), dtype=np.float64)
+        offsets = np.arange(MPC_HORIZON)
+        scale = self.forecast_noise_std * self._horizon_noise_scale
+
         for idx, dc in enumerate(self.dcs):
             pm = dc.price_manager
             cm = dc.ci_manager
-            p_win = pm.prices[(pm.index + offsets) % len(pm.prices)] / 1000.0
-            c_win = cm.carbon_smooth[(cm.time_step + offsets) % len(cm.carbon_smooth)] / 1000.0
+            p_win = (pm.prices[(pm.index + offsets) % len(pm.prices)] / 1000.0).copy()
+            c_win = (cm.carbon_smooth[(cm.time_step + offsets) % len(cm.carbon_smooth)] / 1000.0).copy()
+            if self.forecast_noise_std > 0.0:
+                p_win = np.maximum(1e-4, p_win * np.clip(1.0 + self._noise_rng.normal(0.0, scale), 0.25, 2.5))
+                c_win = np.maximum(0.0, c_win * np.clip(1.0 + self._noise_rng.normal(0.0, scale), 0.25, 2.5))
+
             p0 = float(p_win[0])
             c0 = float(c_win[0])
             p_mean = float(np.mean(p_win))
             c_mean = float(np.mean(c_win))
             ci_kg[idx] = c0
-            nominal_price[idx] = p0 + self.carbon_price * c0
+            nom_vec = p_win + self.carbon_price * c_win
+            nominal_price[idx] = float(nom_vec[0])
+            nominal_price_traj[idx] = nom_vec
+
             env_feat[idx, 0] = p0 / 0.20
             env_feat[idx, 1] = c0 / 0.50
             env_feat[idx, 2] = (p_mean - p0) / 0.20
             env_feat[idx, 3] = (c_mean - c0) / 0.50
 
-            if self.use_shadow_price:
+            if self.use_state_sp:
                 fb_feat[idx, 0] = float(np.clip(self.last_shadow_price[idx] / 0.50, 0.0, 5.0))
                 fb_feat[idx, 1] = float(self.last_soc[idx])
-                fb_feat[idx, 2] = float(np.clip((self.thermal.maximum_c - self.last_zone_temp[idx]) / 10.0, -1.0, 1.5))
-        return env_feat, fb_feat, ci_kg, nominal_price
+                fb_feat[idx, 2] = float(
+                    np.clip((self.thermal.maximum_c - self.last_zone_temp[idx]) / 10.0, -1.0, 1.5)
+                )
+            elif self.keep_phys_state_without_sp and self.use_lower_mpc:
+                # Orthogonal ablation mode: keep battery SoC & thermal margin visible, replace SP channel with nominal
+                fb_feat[idx, 0] = float(np.clip(nominal_price[idx] / 0.50, 0.0, 5.0))
+                fb_feat[idx, 1] = float(self.last_soc[idx])
+                fb_feat[idx, 2] = float(
+                    np.clip((self.thermal.maximum_c - self.last_zone_temp[idx]) / 10.0, -1.0, 1.5)
+                )
+        return env_feat, fb_feat, ci_kg, nominal_price, nominal_price_traj
 
     def _current_resource_snapshot(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         avail_cpu = np.array([dc.available_cores for dc in self.dcs], dtype=np.float64)
@@ -338,7 +460,7 @@ class HierarchicalClusterEnv:
         self.cluster.deliver_arrived_tasks(self.current_time)
 
         time_feat = self._time_features()
-        env_feat, fb_feat, ci_kg, nominal_price = self._dc_env_and_feedback_features()
+        env_feat, fb_feat, ci_kg, nominal_price, nominal_price_traj = self._dc_env_and_feedback_features()
         avail_cpu, avail_gpu, avail_mem, pending_gpu = self._current_resource_snapshot()
 
         # Partition tasks: already past sla_deadline are forced to origin DC (native platform rule)
@@ -387,7 +509,13 @@ class HierarchicalClusterEnv:
         dc_critic[:, 8:11] = fb_feat
 
         critic_obs = np.concatenate([time_feat, batch_summary, dc_critic.ravel()]).astype(np.float32)
-        eff_marginal_price = self.last_shadow_price.copy() if self.use_shadow_price else nominal_price.copy()
+
+        state_price_scalar = self.last_shadow_price.copy() if self.use_state_sp else nominal_price.copy()
+        credit_price_scalar = self.last_shadow_price.copy() if self.use_credit_sp else nominal_price.copy()
+        # Scale nominal trajectory by typical facility PUE (~1.23) when replacing KKT shadow price
+        nom_it_traj = nominal_price_traj * 1.23
+        state_price_traj = self.last_shadow_price_traj.copy() if self.use_state_sp else nom_it_traj.copy()
+        credit_price_traj = self.last_shadow_price_traj.copy() if self.use_credit_sp else nom_it_traj.copy()
 
         return {
             "step_idx": self.step_idx,
@@ -396,7 +524,11 @@ class HierarchicalClusterEnv:
             "fb_feat": fb_feat,
             "ci_kg": ci_kg,
             "nominal_price": nominal_price,
-            "eff_marginal_price": eff_marginal_price,
+            "nominal_price_traj": nominal_price_traj,
+            "eff_marginal_price": state_price_scalar,
+            "credit_marginal_price": credit_price_scalar,
+            "state_price_traj": state_price_traj,
+            "credit_price_traj": credit_price_traj,
             "virt_cpu": avail_cpu.copy(),
             "virt_gpu": avail_gpu.copy(),
             "virt_mem": avail_mem.copy(),
@@ -406,13 +538,56 @@ class HierarchicalClusterEnv:
             "critic_obs": critic_obs,
         }
 
-    def estimate_task_dc_costs(self, task, ctx: dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def task_it_power_kw(self, task) -> np.ndarray:
+        """Calibrated marginal IT power draw (kW) of `task` at each DC."""
+        eff_load_frac = np.maximum(
+            task.cores_req / np.maximum(self.total_cores, 1.0),
+            task.gpu_req / np.maximum(self.total_gpus, 1.0),
+        )
+        return (
+            task.cores_req * self.cpu_kw_per_core
+            + task.gpu_req * self.gpu_kw_per_gpu
+            + task.mem_req * self.mem_kw_per_gb
+            + eff_load_frac * self.fan_kw_full
+        )
+
+    def _integrate_multi_period_it_cost(
+        self,
+        task_it_kw: np.ndarray,
+        duration_min: float,
+        start_delay_min: np.ndarray,
+        price_traj: np.ndarray,
+    ) -> np.ndarray:
         """
-        Compute exact per-DC task cost breakdown (USD) under current step's marginal prices:
-          - total_cost: [N_dc] = tx_cost + carbon_price * tx_co2 + marginal_price * task_it_kwh
+        Integrate task IT execution cost across a 16-step (4h) marginal price trajectory.
+        Tail beyond 4h is priced using the latter-half steady average of the causal 4h window.
+        """
+        slot_min = float(self.timestep_min)
+        a = start_delay_min / slot_min
+        dur_slots = max(float(duration_min) / slot_min, 0.0)
+        b = a + dur_slots
+        k = self._horizon_slots[None, :]
+        overlap = np.maximum(0.0, np.minimum(b[:, None], k + 1.0) - np.maximum(a[:, None], k))
+        tail_slots = np.maximum(0.0, b - np.maximum(a, float(MPC_HORIZON)))
+        tail_price = np.mean(price_traj[:, MPC_HORIZON // 2:], axis=1)
+        slot_energy_kwh = task_it_kw * self.dt_h
+        return slot_energy_kwh * (np.sum(overlap * price_traj, axis=1) + tail_slots * tail_price)
+
+    def estimate_task_dc_costs(
+        self,
+        task,
+        ctx: dict,
+        *,
+        for_credit: bool = False,
+        defer_steps: int = 0,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Compute per-DC task cost breakdown (USD):
+          - total_cost: [N_dc] = tx_cost + carbon_price * tx_co2 + marginal_it_cost
           - tx_cost:    [N_dc] = network transmission fee (USD)
           - tx_delay_s: [N_dc] = network transmission delay (seconds)
-        Uses Lower-MPC KKT shadow price when use_shadow_price=True, else nominal grid price+CI.
+        Supports both single-step (v2) and 16-step multi-period trajectory integration (v3),
+        as well as independent forward-state (`for_credit=False`) vs. backward-credit (`for_credit=True`) pricing.
         """
         origin_idx = self.dc_id_to_idx[task.origin_dc_id]
         bw = float(task.bandwidth_gb)
@@ -422,20 +597,38 @@ class HierarchicalClusterEnv:
         tx_total = tx_cost + tx_co2_usd
         tx_total[origin_idx] = 0.0
 
-        eff_load_frac = np.maximum(
-            task.cores_req / np.maximum(self.total_cores, 1.0),
-            task.gpu_req / np.maximum(self.total_gpus, 1.0),
-        )
-        task_it_kw = (
-            task.cores_req * self.cpu_kw_per_core
-            + task.gpu_req * self.gpu_kw_per_gpu
-            + task.mem_req * self.mem_kw_per_gb
-            + eff_load_frac * self.fan_kw_full
-        )
-        task_it_kwh = task_it_kw * (float(task.duration) / 60.0)
-        comp_cost = ctx["eff_marginal_price"] * task_it_kwh
+        task_it_kw = self.task_it_power_kw(task)
+        dur_min = float(task.duration)
+
+        if self.use_multi_period_sp:
+            traj = ctx["credit_price_traj"] if for_credit else ctx["state_price_traj"]
+            start_delay_min = tx_delay_s / 60.0 + float(defer_steps * self.timestep_min)
+            comp_cost = self._integrate_multi_period_it_cost(task_it_kw, dur_min, start_delay_min, traj)
+        else:
+            price_vec = ctx["credit_marginal_price"] if for_credit else ctx["eff_marginal_price"]
+            task_it_kwh = task_it_kw * (dur_min / 60.0)
+            comp_cost = price_vec * task_it_kwh
+
         total_cost = tx_total + comp_cost
         return total_cost, tx_cost, tx_delay_s
+
+    def _estimate_post_defer_slack_min(
+        self,
+        task,
+        ctx: dict,
+        can_fit: np.ndarray,
+        tx_delay_s: np.ndarray,
+    ) -> np.ndarray:
+        """Estimated remaining SLA slack (minutes) at each DC if `task` defers by 1 step."""
+        remaining_min = (task.sla_deadline - self.current_time).total_seconds() / 60.0
+        trans_min = tx_delay_s / 60.0
+        queue_min = np.where(
+            can_fit,
+            0.0,
+            float(self.timestep_min)
+            * (1.0 + (ctx["virt_pending_gpu"] + float(task.gpu_req)) / np.maximum(0.25 * self.total_gpus, 1.0)),
+        )
+        return (remaining_min - float(self.timestep_min)) - float(task.duration) - trans_min - queue_min
 
     def compute_task_action_mask(
         self,
@@ -476,14 +669,20 @@ class HierarchicalClusterEnv:
         if self.disable_defer_action:
             return dc_mask, can_fit
 
-        # Problem 1 & 2 fix: block deferring past episode boundary (Unfinished_Deferred=0)
-        # and keep a 2-step (30-min) SLA safety buffer before forcing dispatch.
         horizon_remaining_min = (self.end_utc - self.current_time).total_seconds() / 60.0
-        defer_safety_min = 2.0 * float(self.timestep_min)
-        can_defer = (
-            (remaining_min - float(task.duration)) > (defer_safety_min + 1e-6)
-            and (horizon_remaining_min - float(task.duration)) > (float(self.timestep_min) + 1e-6)
-        )
+        within_episode = (horizon_remaining_min - float(task.duration)) > (float(self.timestep_min) + 1e-6)
+
+        if self.use_dynamic_sla_mask:
+            post_slack = self._estimate_post_defer_slack_min(task, ctx, can_fit, tx_delay_s)
+            req_buffer_min = max(float(self.timestep_min), min(45.0, 0.12 * float(task.duration)))
+            can_defer = within_episode and bool(np.any(post_slack >= req_buffer_min))
+        else:
+            defer_safety_min = 2.0 * float(self.timestep_min)
+            can_defer = (
+                (remaining_min - float(task.duration)) > (defer_safety_min + 1e-6)
+                and within_episode
+            )
+
         action_mask = np.empty(self.act_dim, dtype=bool)
         action_mask[0] = bool(can_defer)
         action_mask[1:] = dc_mask
@@ -491,8 +690,8 @@ class HierarchicalClusterEnv:
 
     def build_task_obs_and_mask(self, task, ctx: dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
-        Build normalized Actor observation, physical feasibility mask, and exact per-DC
-        estimated shadow cost vector for a single task using current virtual DC state.
+        Build normalized Actor observation, physical feasibility mask, and per-DC
+        estimated cost vector for a single task using current virtual DC state.
         """
         origin_idx = self.dc_id_to_idx[task.origin_dc_id]
         origin_oh = np.zeros(self.num_dcs, dtype=np.float32)
@@ -508,16 +707,13 @@ class HierarchicalClusterEnv:
             float(np.clip(task.bandwidth_gb / 20.0, 0.0, 5.0)),
         ], dtype=np.float32)
 
-        dc_total_cost, tx_cost_est, tx_delay_est = self.estimate_task_dc_costs(task, ctx)
+        dc_total_cost, tx_cost_est, tx_delay_est = self.estimate_task_dc_costs(task, ctx, for_credit=False, defer_steps=0)
         action_mask, can_fit = self.compute_task_action_mask(task, ctx, tx_delay_s=tx_delay_est)
         dc_mask = action_mask if self.disable_defer_action else action_mask[1:]
         feasible_costs = dc_total_cost[dc_mask] if np.any(dc_mask) else dc_total_cost
         best_feasible_cost = float(np.min(feasible_costs))
-        rel_excess_cost = np.clip(
-            (dc_total_cost - best_feasible_cost) / max(best_feasible_cost, 0.5),
-            0.0,
-            5.0,
-        )
+        denom = max(best_feasible_cost, 0.5)
+        rel_excess_cost = np.clip((dc_total_cost - best_feasible_cost) / denom, 0.0, 5.0)
 
         dc_feat = np.zeros((self.num_dcs, self.per_dc_actor_dim), dtype=np.float32)
         dc_feat[:, 0] = ctx["virt_cpu"] / np.maximum(self.total_cores, 1.0)
@@ -530,6 +726,11 @@ class HierarchicalClusterEnv:
         dc_feat[:, 10:13] = ctx["fb_feat"]
         dc_feat[:, 13] = can_fit.astype(np.float32)
         dc_feat[:, 14] = rel_excess_cost.astype(np.float32)
+
+        if self.use_multi_period_sp:
+            next_cost_1, _, _ = self.estimate_task_dc_costs(task, ctx, for_credit=False, defer_steps=1)
+            rel_defer_saving = np.clip((dc_total_cost - next_cost_1) / denom, -2.0, 2.0)
+            dc_feat[:, 15] = rel_defer_saving.astype(np.float32)
 
         obs = np.concatenate([ctx["time_feat"], origin_oh, task_num, dc_feat.ravel()]).astype(np.float32)
         return obs, action_mask, dc_total_cost
@@ -548,21 +749,75 @@ class HierarchicalClusterEnv:
         task_pos: int,
         action_mask: np.ndarray,
         dc_total_cost: np.ndarray,
+        action_probs: Optional[np.ndarray] = None,
     ) -> None:
-        """Record per-task baseline and decision metadata for bidirectional KKT credit decomposition."""
+        """Record per-task decision metadata for lifecycle (v2) or incremental counterfactual (v3) credit."""
         uid = getattr(task, "_hrl_uid", None)
         if uid is None or uid not in self.task_records:
             return
         rec = self.task_records[uid]
+
+        # Recompute cost vector under credit pricing if forward state SP != backward credit SP
+        if (self.use_credit_sp != self.use_state_sp) or self.credit_mode == "incremental":
+            cred_costs_now, _, tx_delay_s = self.estimate_task_dc_costs(task, ctx, for_credit=True, defer_steps=0)
+        else:
+            cred_costs_now = dc_total_cost
+            tx_delay_s = None
+
+        dc_mask = action_mask if self.disable_defer_action else action_mask[1:]
+        feasible_costs = cred_costs_now[dc_mask] if np.any(dc_mask) else cred_costs_now
+        best_now = float(np.min(feasible_costs))
+
         if rec["baseline_cost_usd"] is None:
-            dc_mask = action_mask if self.disable_defer_action else action_mask[1:]
-            feasible_costs = dc_total_cost[dc_mask] if np.any(dc_mask) else dc_total_cost
-            rec["baseline_cost_usd"] = float(np.min(feasible_costs))
-        rec["decisions"].append((int(step_idx), int(task_pos)))
+            rec["baseline_cost_usd"] = best_now
 
         dc_idx = int(action) if self.disable_defer_action else (int(action) - 1)
-        if dc_idx >= 0:
-            rec["dispatch_cost_usd"] = float(dc_total_cost[dc_idx])
+        chosen_dispatch_cost = float(cred_costs_now[dc_idx]) if dc_idx >= 0 else None
+        if chosen_dispatch_cost is not None:
+            rec["dispatch_cost_usd"] = chosen_dispatch_cost
+
+        if self.credit_mode == "incremental":
+            cred_costs_next1, _, tx_d = self.estimate_task_dc_costs(task, ctx, for_credit=True, defer_steps=1)
+            if tx_delay_s is None:
+                tx_delay_s = tx_d
+            can_fit = (
+                (ctx["virt_cpu"] >= task.cores_req)
+                & (ctx["virt_gpu"] >= task.gpu_req)
+                & (ctx["virt_mem"] >= task.mem_req)
+            )
+            post_slack = self._estimate_post_defer_slack_min(task, ctx, can_fit, tx_delay_s)
+            max_post_slack = float(np.max(post_slack))
+            tight_ratio = max(0.0, 1.0 - max_post_slack / 90.0)
+            risk_cost = self.defer_hold_rate * best_now + self.defer_risk_coef * (tight_ratio ** 2)
+
+            feasible_next1 = cred_costs_next1[dc_mask] if np.any(dc_mask) else cred_costs_next1
+            pred_best_next = float(np.min(feasible_next1))
+
+            # State-only prior Q(s, a') across all actions -> unbiased policy-gradient baseline b(s)
+            if self.disable_defer_action:
+                q_prior = -cred_costs_now
+            else:
+                q_prior = np.empty(self.act_dim, dtype=np.float64)
+                q_prior[0] = -(pred_best_next + risk_cost)
+                q_prior[1:] = -cred_costs_now
+
+            if action_probs is not None and action_probs.shape == q_prior.shape:
+                state_baseline = float(np.dot(action_probs, q_prior))
+            else:
+                state_baseline = -best_now
+
+            rec["decisions"].append({
+                "step_idx": int(step_idx),
+                "task_pos": int(task_pos),
+                "is_defer": bool(dc_idx < 0),
+                "best_now": best_now,
+                "pred_best_next": pred_best_next,
+                "risk_cost": risk_cost,
+                "chosen_cost": chosen_dispatch_cost,
+                "state_baseline": state_baseline,
+            })
+        else:
+            rec["decisions"].append((int(step_idx), int(task_pos)))
 
     def apply_virtual_reservation(self, task, action: int, ctx: dict) -> None:
         """Immediately deduct virtual capacity in ctx when task is assigned to a DC."""
@@ -587,26 +842,67 @@ class HierarchicalClusterEnv:
 
     def get_task_lifecycle_advantages(self, step_task_counts: List[int]) -> List[np.ndarray]:
         """
-        Compute exact per-task bidirectional KKT shadow-price counterfactual advantage:
-            A_life(i) = baseline_cost(s_{t0,i}) - (realized_dispatch_cost(i) + sla_penalty * I[SLA_viol_i])
-        Returns a list of float32 arrays matching step_task_counts.
+        Compute per-task credit advantages:
+          - `lifecycle` (v2): A_life(i) = baseline_cost(t0) - (dispatch_cost + beta * I[viol]) stamped on all decisions.
+          - `incremental` (v3): Telescoping 1-step TD counterfactual advantage q_realized(t_k, a_k) - b(s_{t_k, i}),
+            with exact SLA penalty conservation across a task's decision sequence.
         """
         per_step = [np.zeros(k, dtype=np.float32) for k in step_task_counts]
+
+        if self.credit_mode == "lifecycle":
+            for rec in self.task_records.values():
+                decisions = rec["decisions"]
+                if not decisions:
+                    continue
+                base = rec["baseline_cost_usd"]
+                if base is None:
+                    continue
+                disp = rec["dispatch_cost_usd"]
+                if disp is None:
+                    disp = base
+                realized = float(disp) + (self.sla_penalty_usd if rec["sla_violated"] else 0.0)
+                adv_val = float(base - realized)
+                for s_idx, t_pos in decisions:
+                    if 0 <= s_idx < len(per_step) and 0 <= t_pos < per_step[s_idx].shape[0]:
+                        per_step[s_idx][t_pos] = adv_val
+            return per_step
+
+        # V3 Incremental Counterfactual Credit Decomposition
         for rec in self.task_records.values():
             decisions = rec["decisions"]
-            if not decisions:
+            m_total = len(decisions)
+            if m_total == 0:
                 continue
-            base = rec["baseline_cost_usd"]
-            if base is None:
-                continue
-            disp = rec["dispatch_cost_usd"]
-            if disp is None:
-                disp = base
-            realized = float(disp) + (self.sla_penalty_usd if rec["sla_violated"] else 0.0)
-            adv_val = float(base - realized)
-            for s_idx, t_pos in decisions:
-                if 0 <= s_idx < len(per_step) and 0 <= t_pos < per_step[s_idx].shape[0]:
-                    per_step[s_idx][t_pos] = adv_val
+
+            total_sla_pen = self.sla_penalty_usd if rec["sla_violated"] else 0.0
+            if total_sla_pen > 0.0:
+                exps = 0.70 ** np.arange(m_total - 1, -1, -1, dtype=np.float64)
+                sla_shares = total_sla_pen * (exps / np.sum(exps))
+            else:
+                sla_shares = np.zeros(m_total, dtype=np.float64)
+
+            for k_idx, d_rec in enumerate(decisions):
+                s_idx = d_rec["step_idx"]
+                t_pos = d_rec["task_pos"]
+                if not (0 <= s_idx < len(per_step) and 0 <= t_pos < per_step[s_idx].shape[0]):
+                    continue
+
+                if d_rec["is_defer"]:
+                    if k_idx + 1 < m_total:
+                        next_best = decisions[k_idx + 1]["best_now"]
+                    elif rec["forced_cost_usd"] is not None:
+                        next_best = rec["forced_cost_usd"]
+                    elif rec["dispatch_cost_usd"] is not None:
+                        next_best = rec["dispatch_cost_usd"]
+                    else:
+                        next_best = d_rec["pred_best_next"]
+                    q_real = -(float(next_best) + float(d_rec["risk_cost"]) + float(sla_shares[k_idx]))
+                else:
+                    c_disp = d_rec["chosen_cost"] if d_rec["chosen_cost"] is not None else d_rec["best_now"]
+                    q_real = -(float(c_disp) + float(sla_shares[k_idx]))
+
+                per_step[s_idx][t_pos] = float(q_real - d_rec["state_baseline"])
+
         return per_step
 
     def step(self, actions: List[int], ctx: dict) -> Tuple[Optional[dict], float, bool, dict]:
@@ -628,9 +924,12 @@ class HierarchicalClusterEnv:
             origin_idx = self.dc_id_to_idx[task.origin_dc_id]
             origin_name = self.dc_id_to_name[task.origin_dc_id]
             uid = getattr(task, "_hrl_uid", None)
-            if uid is not None and uid in self.task_records and self.task_records[uid]["dispatch_cost_usd"] is None:
-                dc_costs, _, _ = self.estimate_task_dc_costs(task, ctx)
-                self.task_records[uid]["dispatch_cost_usd"] = float(dc_costs[origin_idx])
+            if uid is not None and uid in self.task_records:
+                dc_costs, _, _ = self.estimate_task_dc_costs(task, ctx, for_credit=True, defer_steps=0)
+                f_cost = float(dc_costs[origin_idx])
+                self.task_records[uid]["forced_cost_usd"] = f_cost
+                if self.task_records[uid]["dispatch_cost_usd"] is None:
+                    self.task_records[uid]["dispatch_cost_usd"] = f_cost
             self.cluster.route_task(task, origin_name, self.current_time)
             self.totals["routed"] += 1
             if not getattr(task, "_hrl_sla_penalized", False):
@@ -701,7 +1000,21 @@ class HierarchicalClusterEnv:
                 z_temp = float(dc_info["dc_zone_temperature_c"])
                 self.last_zone_temp[idx] = z_temp
                 self.temp_errors_c.append(abs(z_temp - float(dc_info["dc_mpc_predicted_zone_c"])))
-                sp_val = float(dc_info["dc_mpc_shadow_price_usd_per_kwh_it"])
+                sp_traj = np.asarray(
+                    dc_info.get(
+                        "dc_mpc_shadow_price_traj_usd_per_kwh_it",
+                        np.full(MPC_HORIZON, float(dc_info["dc_mpc_shadow_price_usd_per_kwh_it"])),
+                    ),
+                    dtype=np.float64,
+                )
+                # Shift 16-step trajectory by +1 step so index 0 aligns with upcoming step t+1 (eliminating 1-step lag)
+                self.last_shadow_price_traj[idx, :-1] = sp_traj[1:]
+                self.last_shadow_price_traj[idx, -1] = sp_traj[-1]
+                sp_val = (
+                    float(self.last_shadow_price_traj[idx, 0])
+                    if self.use_multi_period_sp
+                    else float(dc_info["dc_mpc_shadow_price_usd_per_kwh_it"])
+                )
                 self.last_shadow_price[idx] = sp_val
                 self.shadow_prices_history.append(sp_val)
                 step_mpc_ms += float(dc_info["dc_mpc_control_ms"])
@@ -726,9 +1039,10 @@ class HierarchicalClusterEnv:
                 self.last_zone_temp[idx] = self.thermal.advance(
                     self.last_zone_temp[idx], setpoint, it_kw, self.rated_it_kw[idx]
                 )
-                self.last_shadow_price[idx] = (price_kwh + self.carbon_price * ci_kg) * (
-                    facility_kw / max(it_kw, 1e-6)
-                )
+                inst_pue = facility_kw / max(it_kw, 1e-6)
+                sp_val = (price_kwh + self.carbon_price * ci_kg) * inst_pue
+                self.last_shadow_price[idx] = sp_val
+                self.last_shadow_price_traj[idx] = sp_val
 
             self.zone_temperatures.append(float(self.last_zone_temp[idx]))
 
@@ -736,6 +1050,8 @@ class HierarchicalClusterEnv:
                 self.totals["finished"] += 1
                 if not task.sla_met:
                     self.sla_causes[classify_sla_cause(task)] += 1
+                    if getattr(task, "_hrl_was_deferred", False):
+                        self.deferred_phys_causes[classify_physical_sla_subcause(task)] += 1
                     self._mark_task_sla_violated(task)
                     if not getattr(task, "_hrl_sla_penalized", False):
                         task._hrl_sla_penalized = True
@@ -803,6 +1119,28 @@ class HierarchicalClusterEnv:
         }
         return next_ctx, float(reward), done, step_info
 
+    def _compute_remaining_backlog_it_kwh(self) -> float:
+        """Compute committed remaining IT energy (kWh) of all unfinished tasks at window end."""
+        rem_it_kwh = 0.0
+        now = self.current_time
+        for idx, dc in enumerate(self.dcs):
+            for task in dc.running_tasks:
+                if task.finish_time is not None and task.finish_time > now:
+                    rem_h = (task.finish_time - now).total_seconds() / 3600.0
+                else:
+                    rem_h = 0.0
+                if rem_h > 0.0:
+                    rem_it_kwh += float(self.task_it_power_kw(task)[idx]) * rem_h
+            for task in dc.pending_tasks:
+                rem_it_kwh += float(self.task_it_power_kw(task)[idx]) * (float(task.duration) / 60.0)
+        for _, task, dc_name in self.cluster.in_transit_tasks:
+            idx = self.dc_names.index(dc_name)
+            rem_it_kwh += float(self.task_it_power_kw(task)[idx]) * (float(task.duration) / 60.0)
+        for task in self.deferred_tasks:
+            idx = self.dc_id_to_idx[task.origin_dc_id]
+            rem_it_kwh += float(self.task_it_power_kw(task)[idx]) * (float(task.duration) / 60.0)
+        return rem_it_kwh
+
     def get_episode_summary(self, scenario: str, upper_strategy: str, seed: Optional[int] = None) -> dict:
         unfinished_running = sum(len(dc.running_tasks) for dc in self.dcs)
         unfinished_pending = sum(len(dc.pending_tasks) for dc in self.dcs)
@@ -826,6 +1164,11 @@ class HierarchicalClusterEnv:
         soc_delta_usd = (self.initial_stored_kwh - final_stored_kwh) * mean_eff_price if self.use_lower_mpc else 0.0
         soc_adjusted_cost_usd = total_combined_usd + soc_delta_usd
 
+        avg_pue = self.totals["facility_kwh"] / max(self.totals["it_kwh"], 1e-9)
+        rem_backlog_it_kwh = self._compute_remaining_backlog_it_kwh()
+        backlog_liability_usd = rem_backlog_it_kwh * avg_pue * mean_eff_price
+        work_and_soc_adjusted_cost_usd = soc_adjusted_cost_usd + backlog_liability_usd
+
         overshoot = np.asarray(self.zone_temperatures, dtype=np.float64) - self.thermal.maximum_c
         overshoot = overshoot[overshoot > 1e-7]
         quartiles = np.quantile(overshoot, [0.25, 0.5, 0.75]) if overshoot.size else [None, None, None]
@@ -842,6 +1185,8 @@ class HierarchicalClusterEnv:
             "Start_UTC": self.start_utc.isoformat(),
             "Total_Combined_Cost_USD": total_combined_usd,
             "SoC_Adjusted_Cost_USD": soc_adjusted_cost_usd,
+            "Work_And_SoC_Adjusted_Cost_USD": work_and_soc_adjusted_cost_usd,
+            "Remaining_Backlog_IT_MWh": rem_backlog_it_kwh / 1000.0,
             "Operating_Cost_Incl_Carbon_USD": operating_usd,
             "Electricity_Cost_USD": self.totals["elec_usd"],
             "Battery_Degradation_USD": self.totals["wear_usd"],
@@ -856,7 +1201,7 @@ class HierarchicalClusterEnv:
             "TX_Energy_MWh": self.totals["tx_kwh"] / 1000.0,
             "Facility_Energy_MWh": self.totals["facility_kwh"] / 1000.0,
             "IT_Energy_MWh": self.totals["it_kwh"] / 1000.0,
-            "Average_PUE": self.totals["facility_kwh"] / max(self.totals["it_kwh"], 1e-9),
+            "Average_PUE": avg_pue,
             "Water_m3": self.totals["water_m3"],
             "Thermal_Violation_Count": int(overshoot.size),
             "Max_Zone_Temp_C": max(self.zone_temperatures) if self.zone_temperatures else None,
@@ -876,6 +1221,12 @@ class HierarchicalClusterEnv:
             "SLA_End_Overdue_Unfinished_Count": end_overdue,
             **{f"SLA_{cause}_Count": int(self.sla_causes[cause]) for cause in SLA_CAUSES},
             "SLA_explicit_defer_Count": int(self.sla_causes["explicit_defer"]),
+            "SLA_defer_phys_transit_Count": int(
+                self.deferred_phys_causes["transit_only"] + self.deferred_phys_causes["transit_dom_mixed"]
+            ),
+            "SLA_defer_phys_queue_Count": int(
+                self.deferred_phys_causes["queue_only"] + self.deferred_phys_causes["queue_dom_mixed"]
+            ),
             "Explicit_Defer_Decisions": int(self.totals["defer_decisions"]),
             "Explicit_Defer_Unique_Tasks": len(self.deferred_unique_ids),
             "Arrived_Tasks": int(self.totals["arrived"]),
@@ -895,6 +1246,6 @@ class HierarchicalClusterEnv:
             "Battery_Initial_Stored_kWh": self.initial_stored_kwh if self.use_lower_mpc else None,
             "Battery_Final_Stored_kWh": final_stored_kwh if self.use_lower_mpc else None,
             "Average_Step_ms": float(np.mean(self.step_times_ms)) if self.step_times_ms else None,
-            "Average_5_Site_MPC_ms": float(np.mean(self.mpc_times_ms)) if self.mpc_times_ms else None,
-            "Average_5_Site_MPC_Solve_ms": float(np.mean(self.solve_times_ms)) if self.solve_times_ms else None,
+            "Average_5_Site_MPC_ms": float(np.mean(self.mpc_times_ms)) if self.use_lower_mpc else None,
+            "Average_5_Site_MPC_Solve_ms": float(np.mean(self.solve_times_ms)) if self.use_lower_mpc else None,
         }

@@ -365,3 +365,115 @@ def test_v2_feasibility_mask_masked_actor_and_credit_decomposition():
     assert np.isfinite(lookahead["Total_Combined_Cost_USD"])
 
 
+def test_v3_multiperiod_shadow_price_trajectory_finite_diff(plants, monkeypatch):
+    from dataclasses import replace
+    from algorithms.lower_convex_mpc import LowerConvexMPC
+
+    site = plants[0]
+    mpc = LowerConvexMPC(site.dc_env, site.continuous_battery, site.thermal_model, carbon_price=0.30)
+    energy = site.continuous_battery.energy_kwh
+    prices = np.tile([0.05, 0.08, 0.22, 0.29], 4)
+
+    for init_c, amb, wb, load in [(22.0, 5.0, 3.0, 0.20), (26.3, 36.0, 26.0, 0.88)]:
+        fc = replace(make_case(load, amb, wb), price_usd_per_kwh=prices)
+        sol_proj = mpc.solve(fc, init_c, energy)
+        assert sol_proj.shadow_price_trajectory.shape == (16,)
+        assert sol_proj.shadow_price_trajectory[0] == pytest.approx(sol_proj.shadow_price, abs=1e-12)
+
+        # Projected LP 16-step trajectory must match full simplex LP to machine precision
+        orig_proj = mpc._solve_projected
+        monkeypatch.setattr(mpc, "_solve_projected", mpc._solve_simplex)
+        sol_simp = mpc.solve(fc, init_c, energy)
+        monkeypatch.setattr(mpc, "_solve_projected", orig_proj)
+        assert np.max(np.abs(sol_proj.shadow_price_trajectory - sol_simp.shadow_price_trajectory)) < 1e-7
+
+        # Multi-step finite difference check across future horizon slots
+        eps_kw = 0.02
+        for k in (0, 4, 9, 15):
+            dv = np.zeros(16)
+            dv[k] = eps_kw
+            pert = mpc.solve(fc, init_c, energy, it_delta_kw=dv)
+            fd = (pert.objective_usd - sol_proj.objective_usd) / (eps_kw * 0.25)
+            rel_err_pct = 100.0 * abs(sol_proj.shadow_price_trajectory[k] - fd) / max(abs(fd), 1e-9)
+            assert rel_err_pct < 1.0
+
+
+def test_v3_orthogonal_switches_incremental_credit_and_csco():
+    from algorithms.hrl_mpc_ppo import HRLMPCPPOAgent, PPOConfig
+    from envs.hierarchical_cluster_env import HierarchicalClusterEnv
+    from scripts.eval_hrl_mpc import run_csco_carbon_threshold_heuristic
+
+    # Orthogonal G1 mode: state SP off, credit SP off, but SoC & thermal margin remain exposed
+    env_g1 = HierarchicalClusterEnv(
+        start_windows_utc=["2023-02-01 05:00:00", "2023-05-01 05:00:00"],
+        duration_days=1,
+        use_lower_mpc=True,
+        use_state_sp=False,
+        use_credit_sp=False,
+        keep_phys_state_without_sp=True,
+        use_multi_period_sp=True,
+        credit_mode="incremental",
+        use_dynamic_sla_mask=True,
+        forecast_noise_std=0.10,
+        carbon_price_usd_per_kg=0.30,
+        seed=123,
+    )
+    ctx1 = env_g1.reset(seed=123)
+    assert env_g1.start_utc.month == 2
+    assert np.all(ctx1["fb_feat"][:, 1] > 0.0)  # SoC kept visible!
+    ctx2 = env_g1.reset(seed=123)
+    assert env_g1.start_utc.month == 5  # Multi-window cycling works!
+
+    # Full V3 rollout + incremental PPO update + held-out validation window rollout
+    env_v3 = HierarchicalClusterEnv(
+        start_utc="2023-07-01 05:00:00",
+        duration_days=1,
+        use_lower_mpc=True,
+        use_state_sp=True,
+        use_credit_sp=True,
+        keep_phys_state_without_sp=True,
+        use_multi_period_sp=True,
+        credit_mode="incremental",
+        use_dynamic_sla_mask=True,
+        carbon_price_usd_per_kg=0.30,
+        seed=123,
+    )
+    assert env_v3.actor_obs_dim == 94
+    agent = HRLMPCPPOAgent(
+        actor_obs_dim=env_v3.actor_obs_dim,
+        critic_obs_dim=env_v3.critic_obs_dim,
+        act_dim=env_v3.act_dim,
+        config=PPOConfig(ppo_epochs=2, minibatch_steps=32, center_task_advantage=False),
+        device="cpu",
+        seed=123,
+    )
+    buf, stats = agent.rollout_episode(env_v3, seed=123, deterministic=False, collect_buffer=True)
+    assert stats["steps"] == 96
+    upd = agent.update(buf)
+    assert all(np.isfinite(v) for v in upd.values())
+
+    # Held-out unseen window deterministic evaluation
+    _, val_stats = agent.rollout_episode(
+        env_v3, seed=123, start_utc="2023-08-01 05:00:00", deterministic=True, collect_buffer=False,
+    )
+    assert val_stats["steps"] == 96
+    val_sum = env_v3.get_episode_summary("v3_val", "hrl_mpc_ppo", seed=123)
+    assert val_sum["Thermal_Violation_Count"] == 0
+    assert val_sum["Unfinished_Deferred"] == 0
+    assert np.isfinite(val_sum["Work_And_SoC_Adjusted_Cost_USD"])
+
+    # IEEE TC 2026 CSCO baseline check
+    csco = run_csco_carbon_threshold_heuristic(
+        "CSCO Threshold + MPC",
+        start_utc="2023-08-01 05:00:00",
+        duration_days=1,
+        seed=123,
+        carbon_price=0.30,
+        sla_penalty=10.0,
+    )
+    assert csco["Thermal_Violation_Count"] == 0
+    assert csco["Unfinished_Deferred"] == 0
+    assert csco["Routed_Tasks"] == csco["Arrived_Tasks"]
+
+
+

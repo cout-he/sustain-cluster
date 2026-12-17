@@ -1,23 +1,70 @@
-"""Unified 5-group deterministic evaluation for HRL-MPC v1 at aligned carbon price."""
+"""Unified deterministic evaluation for HRL-MPC (v1/v2/v3), orthogonal SP ablations, and literature baselines."""
 
 import argparse
 from collections import Counter
 from pathlib import Path
 import sys
 from time import perf_counter
+from typing import List, Optional
 
 import numpy as np
 import pandas as pd
+import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from algorithms.hrl_mpc_ppo import HRLMPCPPOAgent
-from envs.hierarchical_cluster_env import HierarchicalClusterEnv, SLA_CAUSES, classify_sla_cause
+from envs.hierarchical_cluster_env import HierarchicalClusterEnv, SLA_CAUSES, TX_KWH_PER_GB, classify_sla_cause
 from envs.sustaindc.continuous_battery import ThermalModel
 from simulation.cluster_manager import DatacenterClusterManager
 from utils.config_loader import load_yaml
+
+
+def _compute_rbc_remaining_backlog_it_kwh(cluster: DatacenterClusterManager, end_time: pd.Timestamp) -> float:
+    """Estimate committed remaining IT kWh of unfinished tasks at episode boundary for RBC runs."""
+    rem_kwh = 0.0
+    for dc in cluster.datacenters.values():
+        dc_model = dc.dc_env.dc
+        n_racks = dc.dc_env.DC_Config.NUM_RACKS
+        has_gpus = bool(dc.dc_env.has_gpus)
+        z = [0.0] * n_racks
+        f = [100.0] * n_racks
+
+        def _p_kw(c_l, g_l, m_l):
+            res = dc_model.compute_datacenter_IT_load_outlet_temp(
+                ITE_load_pct_list=c_l,
+                CRAC_setpoint=22.0,
+                GPU_load_pct_list=g_l if has_gpus else None,
+                MEMORY_load_pct_list=m_l,
+            )
+            if len(res) == 5:
+                cp, fp, mp, gp, _ = res
+            else:
+                cp, fp, mp, _ = res
+                gp = [0.0]
+            return (sum(cp) / 1000.0, sum(fp) / 1000.0, sum(mp) / 1000.0, sum(gp) / 1000.0)
+
+        c0, f0, m0, g0 = _p_kw(z, z, z)
+        c1, f1c, _, _ = _p_kw(f, z, z)
+        _, f1g, _, g1 = _p_kw(z, f, z)
+        _, _, m1, _ = _p_kw(z, z, f)
+        kc = max(0.0, c1 - c0) / max(dc.total_cores, 1.0)
+        kg = max(0.0, g1 - g0) / max(dc.total_gpus, 1.0)
+        km = max(0.0, m1 - m0) / max(dc.total_mem_GB, 1.0)
+        kf = max(0.0, max(f1c, f1g) - f0)
+
+        def _task_kw(t):
+            ef = max(t.cores_req / max(dc.total_cores, 1.0), t.gpu_req / max(dc.total_gpus, 1.0))
+            return t.cores_req * kc + t.gpu_req * kg + t.mem_req * km + ef * kf
+
+        for t in dc.running_tasks:
+            if t.finish_time is not None and t.finish_time > end_time:
+                rem_kwh += _task_kw(t) * ((t.finish_time - end_time).total_seconds() / 3600.0)
+        for t in dc.pending_tasks:
+            rem_kwh += _task_kw(t) * (float(t.duration) / 60.0)
+    return rem_kwh
 
 
 def run_rbc_baseline(
@@ -152,9 +199,11 @@ def run_rbc_baseline(
     final_stored = (
         sum(dc.continuous_battery.energy_kwh for dc in cluster.datacenters.values()) if use_mpc else 0.0
     )
-    soc_adj_cost = total_combined_usd + (
-        (init_stored - final_stored) * float(np.mean(eff_prices)) if use_mpc else 0.0
-    )
+    mean_eff_p = float(np.mean(eff_prices)) if eff_prices else 0.0
+    soc_adj_cost = total_combined_usd + ((init_stored - final_stored) * mean_eff_p if use_mpc else 0.0)
+    avg_pue = totals["facility_kwh"] / max(totals["it_kwh"], 1e-9)
+    rem_backlog_kwh = _compute_rbc_remaining_backlog_it_kwh(cluster, end_time)
+    work_soc_adj_cost = soc_adj_cost + rem_backlog_kwh * avg_pue * mean_eff_p
 
     overshoot = np.asarray(zone_temperatures, dtype=np.float64) - thermal.maximum_c
     overshoot = overshoot[overshoot > 1e-7]
@@ -169,6 +218,8 @@ def run_rbc_baseline(
         "Start_UTC": start_ts.isoformat(),
         "Total_Combined_Cost_USD": total_combined_usd,
         "SoC_Adjusted_Cost_USD": soc_adj_cost,
+        "Work_And_SoC_Adjusted_Cost_USD": work_soc_adj_cost,
+        "Remaining_Backlog_IT_MWh": rem_backlog_kwh / 1000.0,
         "Operating_Cost_Incl_Carbon_USD": operating_usd,
         "Electricity_Cost_USD": totals["elec_usd"],
         "Battery_Degradation_USD": totals["wear_usd"],
@@ -183,7 +234,7 @@ def run_rbc_baseline(
         "TX_Energy_MWh": totals["tx_kwh"] / 1000.0,
         "Facility_Energy_MWh": totals["facility_kwh"] / 1000.0,
         "IT_Energy_MWh": totals["it_kwh"] / 1000.0,
-        "Average_PUE": totals["facility_kwh"] / max(totals["it_kwh"], 1e-9),
+        "Average_PUE": avg_pue,
         "Water_m3": totals["water_m3"],
         "Thermal_Violation_Count": int(overshoot.size),
         "Max_Zone_Temp_C": max(zone_temperatures),
@@ -203,6 +254,8 @@ def run_rbc_baseline(
         "SLA_End_Overdue_Unfinished_Count": end_overdue,
         **{f"SLA_{cause}_Count": int(sla_causes[cause]) for cause in SLA_CAUSES},
         "SLA_explicit_defer_Count": 0,
+        "SLA_defer_phys_transit_Count": 0,
+        "SLA_defer_phys_queue_Count": 0,
         "Explicit_Defer_Decisions": 0,
         "Explicit_Defer_Unique_Tasks": 0,
         "Arrived_Tasks": int(totals["arrived"]),
@@ -235,17 +288,22 @@ def run_shadow_price_greedy(
     seed: int,
     carbon_price: float,
     sla_penalty: float,
+    use_shadow_price: bool = True,
+    use_multi_period_sp: bool = False,
+    forecast_noise: float = 0.0,
 ) -> dict:
-    """Strong myopic heuristic: pick feasible DC minimizing exact TX + KKT shadow compute cost."""
+    """Myopic cost-minimizing heuristic under nominal, single-step KKT, or 16-step KKT pricing."""
     env = HierarchicalClusterEnv(
         start_utc=start_utc,
         duration_days=duration_days,
         use_lower_mpc=True,
-        use_shadow_price=True,
+        use_shadow_price=use_shadow_price,
+        use_multi_period_sp=use_multi_period_sp,
         use_feasibility_mask=True,
         carbon_price_usd_per_kg=carbon_price,
         sla_penalty_usd=sla_penalty,
         disable_defer_action=True,
+        forecast_noise_std=forecast_noise,
         seed=seed,
     )
     ctx = env.reset(seed=seed)
@@ -260,7 +318,12 @@ def run_shadow_price_greedy(
             env.apply_virtual_reservation(task, act, ctx)
             actions.append(act)
         ctx, _, done, _ = env.step(actions, ctx)
-    return env.get_episode_summary(scenario=scenario, upper_strategy="shadow_price_greedy", seed=seed)
+    strat_tag = (
+        "multi_period_sp_greedy"
+        if (use_shadow_price and use_multi_period_sp)
+        else ("shadow_price_greedy" if use_shadow_price else "nominal_price_greedy")
+    )
+    return env.get_episode_summary(scenario=scenario, upper_strategy=strat_tag, seed=seed)
 
 
 def run_lookahead_defer_sp_heuristic(
@@ -271,6 +334,7 @@ def run_lookahead_defer_sp_heuristic(
     seed: int,
     carbon_price: float,
     sla_penalty: float,
+    forecast_noise: float = 0.0,
 ) -> dict:
     """
     Strong spatiotemporal heuristic baseline: combines Lower-MPC KKT shadow prices,
@@ -285,13 +349,13 @@ def run_lookahead_defer_sp_heuristic(
         carbon_price_usd_per_kg=carbon_price,
         sla_penalty_usd=sla_penalty,
         disable_defer_action=False,
+        forecast_noise_std=forecast_noise,
         seed=seed,
     )
     offsets = np.arange(1, 17)
     ctx = env.reset(seed=seed)
     done = False
     while not done:
-        # Compute future 4h minimum nominal effective price at each DC
         future_min_eff = np.zeros(env.num_dcs, dtype=np.float64)
         for idx, dc in enumerate(env.dcs):
             pm, cm = dc.price_manager, dc.ci_manager
@@ -310,10 +374,8 @@ def run_lookahead_defer_sp_heuristic(
             can_defer = bool(action_mask[0])
             should_defer = False
             if can_defer:
-                # 1. Local overflow protection: wait for local capacity rather than paying remote TX
                 if (not can_fit[origin_idx]) and (tx_cost[best_dc_idx] > 0.05):
                     should_defer = True
-                # 2. Forecast valley arbitrage: wait if future 4h local effective price is >=5% cheaper
                 elif future_min_eff[origin_idx] < 0.95 * ctx["nominal_price"][origin_idx]:
                     should_defer = True
 
@@ -324,49 +386,278 @@ def run_lookahead_defer_sp_heuristic(
     return env.get_episode_summary(scenario=scenario, upper_strategy="lookahead_defer_sp", seed=seed)
 
 
+def run_csco_carbon_threshold_heuristic(
+    scenario: str,
+    *,
+    start_utc: str,
+    duration_days: int,
+    seed: int,
+    carbon_price: float,
+    sla_penalty: float,
+    ci_threshold_kg_per_kwh: float = 0.05,
+    min_job_minutes_for_shift: float = 30.0,
+    forecast_noise: float = 0.0,
+) -> dict:
+    """
+    Literature baseline: CSCO (Carbon Savings per unit Cost Overhead) + Carbon-Intensity
+    Threshold + Short-Job Stampede Filtering (Hanafy & Sukprasert et al., IEEE Trans. Computers 2026),
+    coupled with in-step virtual reservation and Lower-Layer Convex MPC.
+    """
+    env = HierarchicalClusterEnv(
+        start_utc=start_utc,
+        duration_days=duration_days,
+        use_lower_mpc=True,
+        use_shadow_price=False,
+        use_dynamic_sla_mask=True,
+        use_feasibility_mask=True,
+        carbon_price_usd_per_kg=carbon_price,
+        sla_penalty_usd=sla_penalty,
+        disable_defer_action=False,
+        forecast_noise_std=forecast_noise,
+        seed=seed,
+    )
+    ctx = env.reset(seed=seed)
+    done = False
+    pue_nom = 1.23
+
+    while not done:
+        nom_traj = ctx["nominal_price_traj"]
+        ci_now = ctx["ci_kg"]
+        elec_now = ctx["nominal_price"] - carbon_price * ci_now
+
+        actions = []
+        for task in ctx["decision_tasks"]:
+            origin_idx = env.dc_id_to_idx[task.origin_dc_id]
+            bw = float(task.bandwidth_gb)
+            tx_cost = env.tx_cost_per_gb[origin_idx] * bw
+            tx_delay_s = env.tx_delay_slope[origin_idx] * bw + env.tx_delay_intercept[origin_idx]
+            action_mask, can_fit = env.compute_task_action_mask(task, ctx, tx_delay_s=tx_delay_s)
+            dc_mask = action_mask[1:]
+            can_defer = bool(action_mask[0])
+
+            it_kwh = env.task_it_power_kw(task) * (float(task.duration) / 60.0) * pue_nom
+            elec_dollars = elec_now * it_kwh + tx_cost
+            co2_kg = ci_now * it_kwh + (bw * TX_KWH_PER_GB * ci_now[origin_idx])
+            co2_kg[origin_idx] = ci_now[origin_idx] * it_kwh[origin_idx]
+
+            # Short-job stampede filter (Hanafy IEEE TC 2026): keep short tasks local if local fits
+            if float(task.duration) < min_job_minutes_for_shift and dc_mask[origin_idx]:
+                act = origin_idx + 1
+            else:
+                # Temporal check: defer if local future nominal carbon-adjusted price drops >= 12%
+                fut_min = float(np.min(nom_traj[origin_idx, 1:]))
+                if can_defer and (
+                    (not can_fit[origin_idx] and np.min(tx_cost[dc_mask]) > 0.10)
+                    or (float(task.duration) >= min_job_minutes_for_shift and fut_min < 0.88 * nom_traj[origin_idx, 0])
+                ):
+                    act = 0
+                elif dc_mask[origin_idx]:
+                    # Spatial CSCO: only migrate to j if CI gain >= threshold AND marginal abatement cost <= carbon_price
+                    best_j = origin_idx
+                    best_score = 0.0
+                    base_elec = elec_dollars[origin_idx]
+                    base_co2 = co2_kg[origin_idx]
+                    for j in np.flatnonzero(dc_mask):
+                        if j == origin_idx:
+                            continue
+                        if (ci_now[origin_idx] - ci_now[j]) < ci_threshold_kg_per_kwh:
+                            continue
+                        co2_saved = base_co2 - co2_kg[j]
+                        if co2_saved <= 1e-6:
+                            continue
+                        extra_dollar = elec_dollars[j] - base_elec
+                        net_val = carbon_price * co2_saved - extra_dollar
+                        if net_val > best_score:
+                            best_score = net_val
+                            best_j = int(j)
+                    act = best_j + 1
+                else:
+                    combined = elec_dollars + carbon_price * co2_kg
+                    act = int(np.argmin(np.where(dc_mask, combined, np.inf))) + 1
+
+            env.apply_virtual_reservation(task, act, ctx)
+            actions.append(act)
+        ctx, _, done, _ = env.step(actions, ctx)
+
+    return env.get_episode_summary(scenario=scenario, upper_strategy="csco_threshold_2026", seed=seed)
+
+
 def run_ppo_checkpoint(
     scenario: str,
     ckpt_path: Path,
     *,
-    use_lower_mpc: bool,
-    use_shadow_price: bool,
-    use_feasibility_mask: bool,
+    use_lower_mpc: Optional[bool] = None,
+    use_shadow_price: Optional[bool] = None,
+    use_feasibility_mask: Optional[bool] = None,
     start_utc: str,
     duration_days: int,
     seed: int,
     carbon_price: float,
     sla_penalty: float,
     device: str,
+    forecast_noise: float = 0.0,
 ) -> dict:
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    saved_flags = dict((payload.get("extra") or {}).get("env_flags") or {})
+
+    env_kwargs = {
+        "use_lower_mpc": saved_flags.get("use_lower_mpc", True if use_lower_mpc is None else use_lower_mpc),
+        "use_shadow_price": saved_flags.get("use_shadow_price", True if use_shadow_price is None else use_shadow_price),
+        "use_state_sp": saved_flags.get("use_state_sp", use_shadow_price),
+        "use_credit_sp": saved_flags.get("use_credit_sp", use_shadow_price),
+        "keep_phys_state_without_sp": saved_flags.get("keep_phys_state_without_sp", False),
+        "use_multi_period_sp": saved_flags.get("use_multi_period_sp", False),
+        "credit_mode": saved_flags.get("credit_mode", "lifecycle"),
+        "use_dynamic_sla_mask": saved_flags.get("use_dynamic_sla_mask", False),
+        "use_feasibility_mask": saved_flags.get(
+            "use_feasibility_mask", True if use_feasibility_mask is None else use_feasibility_mask
+        ),
+        "disable_defer_action": saved_flags.get("disable_defer_action", False),
+    }
+    # Allow explicit caller overrides when saved_flags is absent (v1/v2 checkpoints)
+    if not saved_flags:
+        if use_lower_mpc is not None:
+            env_kwargs["use_lower_mpc"] = bool(use_lower_mpc)
+        if use_shadow_price is not None:
+            env_kwargs["use_shadow_price"] = bool(use_shadow_price)
+            env_kwargs["use_state_sp"] = bool(use_shadow_price)
+            env_kwargs["use_credit_sp"] = bool(use_shadow_price)
+        if use_feasibility_mask is not None:
+            env_kwargs["use_feasibility_mask"] = bool(use_feasibility_mask)
+
     env = HierarchicalClusterEnv(
         start_utc=start_utc,
         duration_days=duration_days,
-        use_lower_mpc=use_lower_mpc,
-        use_shadow_price=use_shadow_price,
-        use_feasibility_mask=use_feasibility_mask,
         carbon_price_usd_per_kg=carbon_price,
         sla_penalty_usd=sla_penalty,
+        forecast_noise_std=forecast_noise,
         seed=seed,
+        **env_kwargs,
     )
     agent = HRLMPCPPOAgent.load(ckpt_path, device=device, seed=seed)
-    agent.rollout_episode(env, seed=seed, deterministic=True, collect_buffer=False)
+    agent.rollout_episode(env, seed=seed, start_utc=start_utc, deterministic=True, collect_buffer=False)
     return env.get_episode_summary(scenario=scenario, upper_strategy="hrl_mpc_ppo", seed=seed)
 
 
+def evaluate_single_window(
+    args,
+    sim_config: dict,
+    sites: list,
+    start_utc: str,
+    named_ckpts: List[tuple],
+) -> List[dict]:
+    rows = []
+    if not args.skip_baselines:
+        for scenario, strategy, use_mpc in (
+            ("RBC (Local Only)", "local_only", False),
+            ("RBC (Lowest Price)", "lowest_price", False),
+            ("RBC (LC Step-Res)", "lowest_carbon_reserved", False),
+            ("MPC-only", "lowest_carbon_reserved", True),
+        ):
+            print(f"[Eval {start_utc[:10]}] Running {scenario} ...", flush=True)
+            rows.append(
+                run_rbc_baseline(
+                    scenario, strategy, use_mpc, sim_config, sites,
+                    start_utc=start_utc, duration_days=args.duration_days,
+                    seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
+                )
+            )
+
+        print(f"[Eval {start_utc[:10]}] Running CSCO Carbon-Threshold + MPC (IEEE TC'26) ...", flush=True)
+        rows.append(
+            run_csco_carbon_threshold_heuristic(
+                "CSCO Threshold + MPC (IEEE TC'26)",
+                start_utc=start_utc, duration_days=args.duration_days,
+                seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
+                forecast_noise=args.forecast_noise,
+            )
+        )
+
+        print(f"[Eval {start_utc[:10]}] Running Nominal-Price Greedy + MPC ...", flush=True)
+        rows.append(
+            run_shadow_price_greedy(
+                "Nominal-Price Greedy + MPC",
+                start_utc=start_utc, duration_days=args.duration_days,
+                seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
+                use_shadow_price=False, use_multi_period_sp=False, forecast_noise=args.forecast_noise,
+            )
+        )
+
+        print(f"[Eval {start_utc[:10]}] Running Shadow-Price Greedy + MPC ...", flush=True)
+        rows.append(
+            run_shadow_price_greedy(
+                "Shadow-Price Greedy + MPC",
+                start_utc=start_utc, duration_days=args.duration_days,
+                seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
+                use_shadow_price=True, use_multi_period_sp=False, forecast_noise=args.forecast_noise,
+            )
+        )
+
+        print(f"[Eval {start_utc[:10]}] Running Multi-Period SP Greedy + MPC ...", flush=True)
+        rows.append(
+            run_shadow_price_greedy(
+                "Multi-Period SP Greedy + MPC",
+                start_utc=start_utc, duration_days=args.duration_days,
+                seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
+                use_shadow_price=True, use_multi_period_sp=True, forecast_noise=args.forecast_noise,
+            )
+        )
+
+        print(f"[Eval {start_utc[:10]}] Running Lookahead-Defer SP + MPC ...", flush=True)
+        rows.append(
+            run_lookahead_defer_sp_heuristic(
+                "Lookahead-Defer SP + MPC",
+                start_utc=start_utc, duration_days=args.duration_days,
+                seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
+                forecast_noise=args.forecast_noise,
+            )
+        )
+
+    for label, cpath, legacy_flags in named_ckpts:
+        print(f"[Eval {start_utc[:10]}] Running {label} ...", flush=True)
+        rows.append(
+            run_ppo_checkpoint(
+                label,
+                Path(cpath),
+                use_lower_mpc=legacy_flags.get("use_lower_mpc"),
+                use_shadow_price=legacy_flags.get("use_shadow_price"),
+                use_feasibility_mask=legacy_flags.get("use_feasibility_mask"),
+                start_utc=start_utc,
+                duration_days=args.duration_days,
+                seed=args.seed,
+                carbon_price=args.carbon_price,
+                sla_penalty=args.sla_penalty,
+                device=args.device,
+                forecast_noise=args.forecast_noise,
+            )
+        )
+
+    return rows
+
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="Evaluate unified HRL-MPC & literature baselines comparison.")
-    parser.add_argument("--pure-rl-ckpt", type=str, default=None, help="Optional checkpoint for Pure RL (w/o Lower MPC).")
-    parser.add_argument("--mask-only-ckpt", type=str, default=None, help="Optional checkpoint for HRL-MPC Mask-Only (credit_w=0).")
-    parser.add_argument("--nosp-ckpt", type=str, default=None, help="Optional checkpoint for HRL-MPC w/o Shadow Price.")
-    parser.add_argument("--full-ckpt", type=str, default=None, help="Optional checkpoint for HRL-MPC Full (v2).")
+    parser = argparse.ArgumentParser(description="Evaluate unified HRL-MPC (v2/v3) & literature baselines.")
+    parser.add_argument("--pure-rl-ckpt", type=str, default=None)
+    parser.add_argument("--mask-only-ckpt", type=str, default=None)
+    parser.add_argument("--nosp-ckpt", type=str, default=None)
+    parser.add_argument("--full-ckpt", type=str, default=None)
+    parser.add_argument(
+        "--ckpt",
+        action="append",
+        default=[],
+        help="Repeatable 'Scenario Label=path/to/best_checkpoint.pt' (auto-loads saved V3 env flags).",
+    )
     parser.add_argument("--start-utc", type=str, default="2023-08-01 05:00:00")
+    parser.add_argument("--eval-windows-utc", type=str, default=None, help="Optional comma-separated held-out test window UTCs.")
     parser.add_argument("--duration-days", type=int, default=7)
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--carbon-price", type=float, default=0.30)
     parser.add_argument("--sla-penalty", type=float, default=10.0)
+    parser.add_argument("--forecast-noise", type=float, default=0.0)
+    parser.add_argument("--skip-baselines", type=lambda v: str(v).lower() in ("1", "true", "yes", "y"), default=False)
     parser.add_argument("--use-feasibility-mask", type=lambda v: str(v).lower() in ("1", "true", "yes", "y"), default=True)
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--output-csv", type=str, default="experiment_reports/v2_hrl_mpc_results.csv")
+    parser.add_argument("--output-csv", type=str, default="experiment_reports/v3_hrl_mpc_results.csv")
     return parser.parse_args()
 
 
@@ -375,133 +666,58 @@ def main():
     sim_config = load_yaml(ROOT / "configs/env/sim_config_paper.yaml")["simulation"]
     sites = load_yaml(ROOT / "configs/env/datacenters.yaml")["datacenters"]
 
-    rows = []
-    for scenario, strategy, use_mpc in (
-        ("RBC (Local Only)", "local_only", False),
-        ("RBC (Lowest Price)", "lowest_price", False),
-        ("RBC (LC Step-Res)", "lowest_carbon_reserved", False),
-        ("MPC-only", "lowest_carbon_reserved", True),
-    ):
-        print(f"[Eval] Running {scenario} ...", flush=True)
-        rows.append(
-            run_rbc_baseline(
-                scenario, strategy, use_mpc, sim_config, sites,
-                start_utc=args.start_utc, duration_days=args.duration_days,
-                seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-            )
-        )
-
-    print("[Eval] Running Shadow-Price Greedy + MPC ...", flush=True)
-    rows.append(
-        run_shadow_price_greedy(
-            "Shadow-Price Greedy + MPC",
-            start_utc=args.start_utc,
-            duration_days=args.duration_days,
-            seed=args.seed,
-            carbon_price=args.carbon_price,
-            sla_penalty=args.sla_penalty,
-        )
-    )
-
-    print("[Eval] Running Lookahead-Defer SP + MPC ...", flush=True)
-    rows.append(
-        run_lookahead_defer_sp_heuristic(
-            "Lookahead-Defer SP + MPC",
-            start_utc=args.start_utc,
-            duration_days=args.duration_days,
-            seed=args.seed,
-            carbon_price=args.carbon_price,
-            sla_penalty=args.sla_penalty,
-        )
-    )
-
+    named_ckpts = []
     if args.pure_rl_ckpt:
-        print("[Eval] Running Pure RL (w/o Lower MPC) ...", flush=True)
-        rows.append(
-            run_ppo_checkpoint(
-                "Pure RL (w/o Lower MPC)",
-                Path(args.pure_rl_ckpt),
-                use_lower_mpc=False,
-                use_shadow_price=False,
-                use_feasibility_mask=args.use_feasibility_mask,
-                start_utc=args.start_utc,
-                duration_days=args.duration_days,
-                seed=args.seed,
-                carbon_price=args.carbon_price,
-                sla_penalty=args.sla_penalty,
-                device=args.device,
-            )
-        )
-
+        named_ckpts.append(("Pure RL (w/o Lower MPC)", args.pure_rl_ckpt, {"use_lower_mpc": False, "use_shadow_price": False, "use_feasibility_mask": args.use_feasibility_mask}))
     if args.mask_only_ckpt:
-        print("[Eval] Running HRL-MPC Mask-Only (w/o Credit) ...", flush=True)
-        rows.append(
-            run_ppo_checkpoint(
-                "HRL-MPC Mask-Only (w/o Credit)",
-                Path(args.mask_only_ckpt),
-                use_lower_mpc=True,
-                use_shadow_price=True,
-                use_feasibility_mask=True,
-                start_utc=args.start_utc,
-                duration_days=args.duration_days,
-                seed=args.seed,
-                carbon_price=args.carbon_price,
-                sla_penalty=args.sla_penalty,
-                device=args.device,
-            )
-        )
-
+        named_ckpts.append(("HRL-MPC Mask-Only (w/o Credit)", args.mask_only_ckpt, {"use_lower_mpc": True, "use_shadow_price": True, "use_feasibility_mask": True}))
     if args.nosp_ckpt:
-        print("[Eval] Running HRL-MPC w/o Shadow Price ...", flush=True)
-        rows.append(
-            run_ppo_checkpoint(
-                "HRL-MPC w/o Shadow Price",
-                Path(args.nosp_ckpt),
-                use_lower_mpc=True,
-                use_shadow_price=False,
-                use_feasibility_mask=args.use_feasibility_mask,
-                start_utc=args.start_utc,
-                duration_days=args.duration_days,
-                seed=args.seed,
-                carbon_price=args.carbon_price,
-                sla_penalty=args.sla_penalty,
-                device=args.device,
-            )
-        )
-
+        named_ckpts.append(("HRL-MPC w/o Shadow Price", args.nosp_ckpt, {"use_lower_mpc": True, "use_shadow_price": False, "use_feasibility_mask": args.use_feasibility_mask}))
     if args.full_ckpt:
-        print("[Eval] Running HRL-MPC Full (v2) ...", flush=True)
-        rows.append(
-            run_ppo_checkpoint(
-                "HRL-MPC Full (v2)",
-                Path(args.full_ckpt),
-                use_lower_mpc=True,
-                use_shadow_price=True,
-                use_feasibility_mask=args.use_feasibility_mask,
-                start_utc=args.start_utc,
-                duration_days=args.duration_days,
-                seed=args.seed,
-                carbon_price=args.carbon_price,
-                sla_penalty=args.sla_penalty,
-                device=args.device,
-            )
-        )
+        named_ckpts.append(("HRL-MPC Full", args.full_ckpt, {"use_lower_mpc": True, "use_shadow_price": True, "use_feasibility_mask": args.use_feasibility_mask}))
+    for spec in args.ckpt:
+        if "=" not in spec:
+            raise ValueError(f"Expected 'Label=path' in --ckpt, got: {spec}")
+        lbl, pth = spec.split("=", 1)
+        named_ckpts.append((lbl.strip(), pth.strip(), {}))
+
+    windows = (
+        [w.strip() for w in args.eval_windows_utc.split(",") if w.strip()]
+        if args.eval_windows_utc
+        else [args.start_utc]
+    )
+
+    all_rows = []
+    for win in windows:
+        all_rows.extend(evaluate_single_window(args, sim_config, sites, win, named_ckpts))
 
     out_path = Path(args.output_csv)
     if not out_path.is_absolute():
         out_path = ROOT / out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(all_rows)
     df.to_csv(out_path, index=False, float_format="%.6f")
-    print(f"\nSaved unified {len(rows)}-group results to: {out_path}\n", flush=True)
+    print(f"\nSaved unified results ({len(df)} rows across {len(windows)} window(s)) to: {out_path}\n", flush=True)
 
     cols = [
-        "Scenario", "Total_Combined_Cost_USD", "SoC_Adjusted_Cost_USD",
+        "Start_UTC", "Scenario", "Total_Combined_Cost_USD", "Work_And_SoC_Adjusted_Cost_USD",
         "Electricity_Cost_USD", "TX_Cost_USD", "Total_CO2_t",
-        "SLA_Violation_All_Pct", "Thermal_Violation_Count", "Max_Zone_Temp_C",
+        "SLA_Violation_All_Pct", "Thermal_Violation_Count",
         "Explicit_Defer_Decisions", "Average_Step_ms",
     ]
     print(df[cols].to_string(index=False), flush=True)
+
+    if len(windows) > 1:
+        agg_cols = [
+            "Total_Combined_Cost_USD", "SoC_Adjusted_Cost_USD", "Work_And_SoC_Adjusted_Cost_USD",
+            "Electricity_Cost_USD", "TX_Cost_USD", "Total_CO2_t",
+            "SLA_Violation_All_Pct", "Thermal_Violation_Count", "Explicit_Defer_Decisions",
+        ]
+        summary_df = df.groupby("Scenario", sort=False)[agg_cols].mean().reset_index()
+        agg_path = out_path.with_name(out_path.stem + "_mean_across_windows.csv")
+        summary_df.to_csv(agg_path, index=False, float_format="%.6f")
+        print(f"\n=== Mean Across {len(windows)} Held-Out Windows (saved to {agg_path}) ===", flush=True)
+        print(summary_df.to_string(index=False), flush=True)
 
 
 if __name__ == "__main__":

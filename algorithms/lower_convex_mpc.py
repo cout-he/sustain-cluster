@@ -1,12 +1,20 @@
 """Rolling 16-step physical LP and first-step KKT workload sensitivity."""
 
 from dataclasses import dataclass
+import threading
 from time import perf_counter
 import warnings
 
 import numpy as np
-from scipy.optimize import OptimizeWarning, linprog
+from scipy.optimize import OptimizeResult, OptimizeWarning, linprog
 from scipy.sparse import csr_matrix, vstack
+
+try:
+    import scipy.optimize._highspy._core as _highs_core
+except Exception:  # pragma: no cover - fallback for non-standard SciPy builds
+    _highs_core = None
+
+_HIGHS_TLS = threading.local()
 
 
 SETPOINTS = np.array([18.0, 20.0, 22.0, 24.0, 26.5])
@@ -45,6 +53,10 @@ class MPCSolution:
     thermal_sensitivity: float
     marginal_pue: float
     shadow_price: float
+    shadow_price_trajectory: np.ndarray = None
+    power_dual_trajectory: np.ndarray = None
+    thermal_sensitivity_trajectory: np.ndarray = None
+    marginal_pue_trajectory: np.ndarray = None
 
 
 class LowerConvexMPC:
@@ -146,7 +158,7 @@ class LowerConvexMPC:
         self.battery_ub = csr_matrix(np.vstack((battery_rows, storage_rows)))
         self.battery_bounds = self.projected_bounds[:2] * h
 
-    def _solve_projected(self, anchor_kw, effective, rhs_eq, first_anchor_sensitivity, heat_coeff):
+    def _solve_projected(self, anchor_kw, effective, rhs_eq, anchor_sensitivity, heat_coeff):
         """Project the five-weight simplex onto the lower power envelope.
 
         At positive import prices, an optimal solution exists on this envelope.
@@ -164,11 +176,12 @@ class LowerConvexMPC:
             # Stage cost is nondecreasing in facility draw at positive prices.
             # The unconstrained per-step power minima are therefore globally optimal
             # when their complete RC trajectory already meets the safety limits.
-            current_best = anchor_kw[0, best[0]]
-            ties = np.abs(anchor_kw[0] - current_best) <= 1e-9
+            best_vals = anchor_kw[self.offsets, best][:, None]
+            ties = np.abs(anchor_kw - best_vals) <= 1e-9
+            m_pue_traj = np.where(ties, anchor_sensitivity, np.inf).min(axis=1)
             return self._solve_battery_only(
                 anchor_kw[self.offsets, best], effective, initial_kwh, free_setpoints,
-                free_zone, float(first_anchor_sensitivity[ties].min()),
+                free_zone, m_pue_traj,
             )
 
         left, right = ANCHOR_PAIRS.T
@@ -217,23 +230,37 @@ class LowerConvexMPC:
 
         trajectory = result.x.reshape(self.projected_idx.shape)
         temperatures = trajectory[:, SETPOINT]
-        first_facets = facets[steps == 0]
-        k0, k1 = left[first_facets], right[first_facets]
-        fraction = (temperatures[0] - SETPOINTS[k0]) / self.pair_spans[first_facets]
-        m_pue_by_facet = (1.0 - fraction) * first_anchor_sensitivity[k0] + fraction * first_anchor_sensitivity[k1]
-        n_first = len(first_facets)
-        power_duals = -(result.ineqlin.marginals[:n_first]
-                        + result.ineqlin.marginals[n_facets:n_facets + n_first]) / dt
-        power_dual = float(power_duals.sum())
-        power_sensitivity = float(power_duals @ m_pue_by_facet)
-        m_pue = power_sensitivity / power_dual if power_dual else float(
-            np.interp(temperatures[0], SETPOINTS, first_anchor_sensitivity)
+
+        # Full 16-step analytical KKT marginal power & thermal dual trajectories
+        k0_all, k1_all = left[facets], right[facets]
+        frac_all = (temperatures[steps] - SETPOINTS[k0_all]) / self.pair_spans[facets]
+        m_pue_all_facets = (
+            (1.0 - frac_all) * anchor_sensitivity[steps, k0_all]
+            + frac_all * anchor_sensitivity[steps, k1_all]
         )
+        facet_power_duals = -(
+            result.ineqlin.marginals[:n_facets]
+            + result.ineqlin.marginals[n_facets:2 * n_facets]
+        ) / dt
+        power_dual_traj = np.bincount(steps, weights=facet_power_duals, minlength=h).astype(np.float64)
+        power_sens_traj = np.bincount(
+            steps, weights=facet_power_duals * m_pue_all_facets, minlength=h,
+        ).astype(np.float64)
+        m_pue_traj = np.empty(h, dtype=np.float64)
+        pos_dual = np.abs(power_dual_traj) > 1e-12
+        m_pue_traj[pos_dual] = power_sens_traj[pos_dual] / power_dual_traj[pos_dual]
+        for s_idx in np.flatnonzero(~pos_dual):
+            m_pue_traj[s_idx] = float(np.interp(temperatures[s_idx], SETPOINTS, anchor_sensitivity[s_idx]))
+
         heat_duals = -result.ineqlin.marginals[2 * n_facets:2 * n_facets + h]
         thermal_limit_dual = float(heat_duals[0])
-        # KKT back-substitution recovers the equality RHS dual of the
-        # uncondensed RC model, including heat limits later in the horizon.
-        thermal_sensitivity = float(heat_duals @ self.thermal_propagation[:, 0])
+        # KKT back-substitution recovers the equality RHS dual vector dJ*/db_k for all k=0..H-1.
+        thermal_sens_traj = (heat_duals @ self.thermal_propagation).astype(np.float64)
+        sp_traj = power_sens_traj + thermal_sens_traj * (heat_coeff / dt)
+
+        power_dual = float(power_dual_traj[0])
+        m_pue = float(m_pue_traj[0])
+        thermal_sensitivity = float(thermal_sens_traj[0])
         signed_flow = trajectory[:, FLOW]
         charge = np.maximum(signed_flow, 0.0) / eta_c
         discharge = np.maximum(-signed_flow, 0.0) * eta_d
@@ -245,11 +272,76 @@ class LowerConvexMPC:
             temperatures, grid_kw, charge, discharge, heat_base + self.heat_control @ temperatures, energy_kwh,
             trajectory[:, PROJECTED_SLACK], float(result.fun - terminal_price * initial_kwh),
             power_dual, thermal_limit_dual, thermal_sensitivity, m_pue,
-            power_sensitivity + thermal_sensitivity * heat_coeff / dt,
+            float(sp_traj[0]), sp_traj, power_dual_traj, thermal_sens_traj, m_pue_traj,
         )
 
     @staticmethod
     def _solve_cost_epigraph(objective, ub, rhs_ub, bounds):
+        # Reuse a persistent thread-local HiGHS instance (primal simplex) to avoid wrapper overhead.
+        if _highs_core is not None:
+            solver = getattr(_HIGHS_TLS, "solver", None)
+            if solver is None:
+                solver = _highs_core._Highs()
+                opts = _highs_core.HighsOptions()
+                opts.presolve = "off"
+                opts.simplex_strategy = 4
+                opts.output_flag = False
+                opts.log_to_console = False
+                opts.highs_debug_level = int(_highs_core.HighsDebugLevel.kHighsDebugLevelNone)
+                solver.passOptions(opts)
+                _HIGHS_TLS.solver = solver
+                _HIGHS_TLS.bounds_cache = {}
+                _HIGHS_TLS.lhs_cache = {}
+
+            bounds_key = (len(bounds), tuple(bounds))
+            cached_bounds = _HIGHS_TLS.bounds_cache.get(bounds_key)
+            if cached_bounds is None:
+                inf = _highs_core.kHighsInf
+                lb = np.array([-inf if b[0] is None else float(b[0]) for b in bounds], dtype=np.float64)
+                ub_v = np.array([inf if b[1] is None else float(b[1]) for b in bounds], dtype=np.float64)
+                cached_bounds = (lb, ub_v)
+                _HIGHS_TLS.bounds_cache[bounds_key] = cached_bounds
+            lb, ub_v = cached_bounds
+
+            m_rows = int(rhs_ub.shape[0])
+            lhs = _HIGHS_TLS.lhs_cache.get(m_rows)
+            if lhs is None:
+                lhs = np.full(m_rows, -_highs_core.kHighsInf, dtype=np.float64)
+                _HIGHS_TLS.lhs_cache[m_rows] = lhs
+
+            A = ub if ub.format == "csc" else ub.tocsc()
+            n_cols = int(lb.shape[0])
+            lp = _highs_core.HighsLp()
+            lp.num_col_ = n_cols
+            lp.num_row_ = m_rows
+            lp.a_matrix_.num_col_ = n_cols
+            lp.a_matrix_.num_row_ = m_rows
+            lp.a_matrix_.format_ = _highs_core.MatrixFormat.kColwise
+            lp.col_cost_ = np.ascontiguousarray(objective.ravel(), dtype=np.float64)
+            lp.col_lower_ = lb
+            lp.col_upper_ = ub_v
+            lp.row_lower_ = lhs
+            lp.row_upper_ = np.ascontiguousarray(rhs_ub, dtype=np.float64)
+            lp.a_matrix_.start_ = A.indptr
+            lp.a_matrix_.index_ = A.indices
+            lp.a_matrix_.value_ = A.data
+
+            solver.clearSolver()
+            solver.passModel(lp)
+            solver.run()
+            model_status = solver.getModelStatus()
+            if model_status != _highs_core.HighsModelStatus.kOptimal:
+                raise RuntimeError(
+                    f"Lower MPC failed (HiGHS {int(model_status)}): {solver.modelStatusToString(model_status)}"
+                )
+            sol = solver.getSolution()
+            info = solver.getInfo()
+            return OptimizeResult(
+                x=np.asarray(sol.col_value, dtype=np.float64),
+                fun=float(info.objective_function_value),
+                ineqlin=OptimizeResult(marginals=np.asarray(sol.row_dual, dtype=np.float64)),
+            )
+
         # SciPy forwards HiGHS's native primal-simplex option.
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", "Unrecognized options detected.*simplex_strategy", OptimizeWarning)
@@ -259,7 +351,7 @@ class LowerConvexMPC:
             raise RuntimeError(f"Lower MPC failed (HiGHS {result.status}): {result.message}")
         return result
 
-    def _solve_battery_only(self, facility_kw, effective, initial_kwh, setpoints, zone, marginal_pue):
+    def _solve_battery_only(self, facility_kw, effective, initial_kwh, setpoints, zone, m_pue_traj):
         h = self.horizon
         dt = self.battery.timestep_h
         eta_c, eta_d = self.battery.charge_efficiency, self.battery.discharge_efficiency
@@ -277,14 +369,21 @@ class LowerConvexMPC:
         discharge = np.maximum(-stored_kw, 0.0) * eta_d
         grid_kw = np.maximum(0.0, facility_kw + charge - discharge)
         energy_kwh = initial_kwh + dt * np.cumsum(stored_kw)
-        power_dual = -float(result.ineqlin.marginals[0] + result.ineqlin.marginals[h]) / dt
+        power_dual_traj = (-(result.ineqlin.marginals[:h] + result.ineqlin.marginals[h:2 * h]) / dt).astype(np.float64)
+        thermal_sens_traj = np.zeros(h, dtype=np.float64)
+        m_pue_arr = np.asarray(m_pue_traj, dtype=np.float64)
+        if m_pue_arr.ndim == 0:
+            m_pue_arr = np.full(h, float(m_pue_arr), dtype=np.float64)
+        sp_traj = power_dual_traj * m_pue_arr
+        power_dual = float(power_dual_traj[0])
+        marginal_pue = float(m_pue_arr[0])
         return MPCSolution(
             setpoints, grid_kw, charge, discharge, zone, energy_kwh, np.zeros(h),
             float(result.fun - terminal_price * initial_kwh), power_dual, 0.0, 0.0,
-            marginal_pue, power_dual * marginal_pue,
+            marginal_pue, float(sp_traj[0]), sp_traj, power_dual_traj, thermal_sens_traj, m_pue_arr,
         )
 
-    def solve(self, forecast, zone_c, energy_kwh, *, first_it_delta_kw=0.0):
+    def solve(self, forecast, zone_c, energy_kwh, *, first_it_delta_kw=0.0, it_delta_kw=None):
         h = self.horizon
         dt = self.battery.timestep_h
         t = self.thermal
@@ -295,35 +394,42 @@ class LowerConvexMPC:
         total_kw, it_kw = self.plant.sample_calibrated_power_kw(
             cpu, mem, gpu, setpoints, ambient, wet_bulb,
         )
-        # Inject a physical IT load perturbation at every anchor of the first step.
-        anchors_kw = total_kw[:, :-1].copy()
 
-        def first_power(delta_kw):
-            return self.plant.calibrated_total_power_kw(
-                it_kw[0, :-1] + delta_kw, SETPOINTS, ambient[0], wet_bulb[0],
-            )
-
+        delta_vec = np.zeros(h, dtype=np.float64)
         if first_it_delta_kw:
-            anchors_kw[0] = first_power(first_it_delta_kw)
-        forecast_it_kw = it_kw[:, -1].copy()
-        forecast_it_kw[0] += first_it_delta_kw
+            delta_vec[0] += float(first_it_delta_kw)
+        if it_delta_kw is not None:
+            delta_vec += np.asarray(it_delta_kw, dtype=np.float64)
+
+        if np.any(delta_vec != 0.0):
+            anchors_kw = self.plant.calibrated_total_power_kw(
+                it_kw[:, :-1] + delta_vec[:, None], SETPOINTS, ambient, wet_bulb,
+            )
+            forecast_it_kw = it_kw[:, -1] + delta_vec
+        else:
+            anchors_kw = total_kw[:, :-1].copy()
+            forecast_it_kw = it_kw[:, -1].copy()
+
         heat_coeff = (1.0 - t.alpha) * t.load_rise_c / self.rated_it_kw
         rhs_eq = np.r_[np.ones(h), (1.0 - t.alpha) * t.approach_c + heat_coeff * forecast_it_kw,
                        np.zeros(h)]
         rhs_eq[h] += t.alpha * zone_c
         rhs_eq[2 * h] = energy_kwh
 
-        # Marginal facility draw at each anchor for additional physical IT work.
+        # Vectorized marginal facility draw at every anchor across all H horizon steps.
         epsilon = 0.01  # kW
-        first_anchor_sensitivity = (first_power(first_it_delta_kw + epsilon) - anchors_kw[0]) / epsilon
+        perturbed_anchors = self.plant.calibrated_total_power_kw(
+            it_kw[:, :-1] + (delta_vec[:, None] + epsilon), SETPOINTS, ambient, wet_bulb,
+        )
+        anchor_sensitivity = (perturbed_anchors - anchors_kw) / epsilon
         if np.all(effective > 0):
             return self._solve_projected(
-                anchors_kw, effective, rhs_eq, first_anchor_sensitivity, heat_coeff,
+                anchors_kw, effective, rhs_eq, anchor_sensitivity, heat_coeff,
             )
 
-        return self._solve_simplex(anchors_kw, effective, rhs_eq, first_anchor_sensitivity, heat_coeff)
+        return self._solve_simplex(anchors_kw, effective, rhs_eq, anchor_sensitivity, heat_coeff)
 
-    def _solve_simplex(self, anchors_kw, effective, rhs_eq, first_anchor_sensitivity, heat_coeff):
+    def _solve_simplex(self, anchors_kw, effective, rhs_eq, anchor_sensitivity, heat_coeff):
         h = self.horizon
         dt = self.battery.timestep_h
         objective = self.objective.copy()
@@ -368,20 +474,26 @@ class LowerConvexMPC:
                 )
 
         weights = trajectory[:, FIRST_ANCHOR:]
-        marginal_pue = float(weights[0] @ first_anchor_sensitivity)
-        power_dual = -float(result.ineqlin.marginals[0]) / dt
-        if effective[0] <= 0:
-            power_dual -= float(result.eqlin.marginals[3 * h]) / dt
+        m_pue_traj = np.einsum("tk,tk->t", weights, anchor_sensitivity).astype(np.float64)
+        power_dual_traj = (-result.ineqlin.marginals[:h] / dt).astype(np.float64)
+        if exact_grid_steps.size:
+            power_dual_traj[exact_grid_steps] -= result.eqlin.marginals[3 * h:] / dt
         thermal_limit_dual = -float(result.ineqlin.marginals[h])
         # The equality is written T_next - a*T_prev - (1-a)*T_set = b.
         # HiGHS gives dJ/db directly for equality RHSs, including later thermal limits.
-        thermal_sensitivity = float(result.eqlin.marginals[h])
-        shadow_price = power_dual * marginal_pue + thermal_sensitivity * heat_coeff / dt
+        thermal_sens_traj = result.eqlin.marginals[h:2 * h].astype(np.float64, copy=True)
+        sp_traj = power_dual_traj * m_pue_traj + thermal_sens_traj * (heat_coeff / dt)
+
+        marginal_pue = float(m_pue_traj[0])
+        power_dual = float(power_dual_traj[0])
+        thermal_sensitivity = float(thermal_sens_traj[0])
+        shadow_price = float(sp_traj[0])
 
         return MPCSolution(
             weights @ SETPOINTS, trajectory[:, GRID], trajectory[:, CHARGE], trajectory[:, DISCHARGE],
             trajectory[:, ZONE], trajectory[:, ENERGY], trajectory[:, SLACK], float(result.fun),
             power_dual, thermal_limit_dual, thermal_sensitivity, marginal_pue, shadow_price,
+            sp_traj, power_dual_traj, thermal_sens_traj, m_pue_traj,
         )
 
     def forecast(self, site):
