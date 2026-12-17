@@ -1,6 +1,6 @@
-"""Physical Mechanism Verification of 16-Step Multi-Period KKT Shadow Pricing vs. Exact MPC Re-Solve.
+"""Compare 16-step KKT pricing with LP re-solves and optional open-loop replay.
 
-Directly evaluates how accurately 5 marginal pricing estimators predict the TRUE physical
+Directly evaluates how accurately 5 marginal pricing estimators predict the model
 objective increment Delta J*_{ij} = J*_j(L_j + Delta L_i) - J*_j(L_j) of adding real
 heterogeneous tasks (short, medium, and >=2h/4h GPU jobs) to each datacenter:
   - M1: Nominal Grid Price (p_elec + alpha_c * CI)
@@ -11,6 +11,7 @@ heterogeneous tasks (short, medium, and >=2h/4h GPU jobs) to each datacenter:
 """
 
 import argparse
+from copy import copy
 from pathlib import Path
 import sys
 
@@ -25,6 +26,31 @@ if str(ROOT) not in sys.path:
 from envs.hierarchical_cluster_env import HierarchicalClusterEnv, MPC_HORIZON, TX_KWH_PER_GB
 
 
+def replay_cost(dc, fc, sol, delta):
+    """Nonlinear 4h open-loop replay. No policy or live state is modified.
+
+    Re-evaluate the two LP schedules separately with inlet-dependent IT,
+    physical chiller cycling, and feasible battery flow. Compare economic
+    costs with terminal battery credit. Track thermal violations separately.
+    """
+    plant = copy(dc.dc_env.cooling)
+    plant.state = plant.state.copy()
+    battery = copy(dc.continuous_battery)
+    prices = fc.price_usd_per_kwh + dc.lower_mpc.carbon_price * fc.carbon_kg_per_kwh
+    cost = 0.
+    violates = False
+    for t, price in enumerate(prices):
+        info = plant.step(fc.loads[t], fc.ambient_c[t], fc.wet_bulb_c[t],
+                          sol.zone_c[t], sol.cooling_kw[t], extra_it_kw=delta[t])
+        violates |= (info["dc_max_inlet_c"] + plant.p.hotspot_k > 27 + 1e-7
+                     or info["dc_min_inlet_c"] < 18 - 1e-7)
+        flow = battery.step(max(0., sol.charge_kw[t]) if sol.charge_kw[t] > 1e-7 else 0.,
+                            max(0., sol.discharge_kw[t]) if sol.discharge_kw[t] > 1e-7 else 0.,
+                            info["dc_total_power_kW"])
+        cost += price * flow.grid_kw * battery.timestep_h + flow.degradation_usd
+    return cost - battery.energy_kwh * prices.mean() * battery.discharge_efficiency, violates
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Verify multi-period KKT shadow price physical accuracy.")
     parser.add_argument("--start-utc", type=str, default="2023-08-01 05:00:00")
@@ -32,6 +58,7 @@ def parse_args():
     parser.add_argument("--sample-every-steps", type=int, default=8)
     parser.add_argument("--max-tasks-per-sample", type=int, default=4)
     parser.add_argument("--carbon-price", type=float, default=0.30)
+    parser.add_argument("--physics-mode", choices=["calibrated", "cooling_v3"], default="calibrated")
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--output-csv", type=str, default="experiment_reports/v3_sp_physical_accuracy.csv")
     return parser.parse_args()
@@ -39,7 +66,10 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.physics_mode == "cooling_v3" and args.output_csv == "experiment_reports/v3_sp_physical_accuracy.csv":
+        args.output_csv = "experiment_reports/cooling_v3_shadow.csv"
     env = HierarchicalClusterEnv(
+        physics_mode=args.physics_mode,
         start_utc=args.start_utc,
         duration_days=args.duration_days,
         use_lower_mpc=True,
@@ -75,6 +105,10 @@ def main():
                 base_fc.append(fc)
                 base_sol.append(sol)
 
+            replay = args.physics_mode == "cooling_v3"
+            if replay:
+                baseline = [replay_cost(dc, fc, sol, np.zeros(MPC_HORIZON))
+                            for dc, fc, sol in zip(env.dcs, base_fc, base_sol)]
             for task in picked:
                 origin_idx = env.dc_id_to_idx[task.origin_dc_id]
                 bw = float(task.bandwidth_gb)
@@ -97,6 +131,8 @@ def main():
                     continue
 
                 true_it_cost = np.zeros(env.num_dcs, dtype=np.float64)
+                replay_delta = np.zeros(env.num_dcs)
+                violated_pairs = 0
                 m1_it = np.zeros(env.num_dcs, dtype=np.float64)
                 m2_it = np.zeros(env.num_dcs, dtype=np.float64)
                 m3_it = np.zeros(env.num_dcs, dtype=np.float64)
@@ -109,6 +145,11 @@ def main():
                         base_fc[j], dc.zone_temperature_c, dc.continuous_battery.energy_kwh, it_delta_kw=delta_kw_vec,
                     )
                     true_it_cost[j] = float(sol_pert.objective_usd - base_sol[j].objective_usd)
+
+                    if replay:
+                        replay_usd, violated = replay_cost(dc, base_fc[j], sol_pert, delta_kw_vec)
+                        replay_delta[j] = replay_usd - baseline[j][0]
+                        violated_pairs += int(violated or baseline[j][1])
 
                     nom0 = float(base_fc[j].price_usd_per_kwh[0] + args.carbon_price * base_fc[j].carbon_kg_per_kwh[0])
                     mpue0 = float(base_sol[j].marginal_pue)
@@ -128,7 +169,7 @@ def main():
                 for m_name, est_it in (
                     ("M1_Nominal_Grid_Price", m1_it),
                     ("M2_Nominal_x_FixedPUE", m2_it),
-                    ("M3_Nominal_x_Dynamic_mPUE", m3_it),
+                    ("M3_Direct_UPS_PDU" if replay else "M3_Nominal_x_Dynamic_mPUE", m3_it),
                     ("M4_SingleStep_KKT_SP_v2", m4_it),
                     ("M5_MultiPeriod_16Step_KKT_SP_v3", m5_it),
                 ):
@@ -139,6 +180,12 @@ def main():
                         rho = 1.0
                     records.append({
                         "Method": m_name,
+                        **({
+                            "Replay_MAE": np.mean(np.abs(est_it - replay_delta)),
+                            "Replay_Top1": int(pick_dc == np.argmin(tx_total + replay_delta)),
+                            "Replay_Regret": (tx_total + replay_delta)[pick_dc] - np.min(tx_total + replay_delta),
+                            "Replay_Any_Violation_Pct": 100 * violated_pairs / env.num_dcs,
+                        } if replay else {}),
                         "Is_Long_Task_ge_2h": is_long,
                         "Duration_min": dur_min,
                         "IT_Abs_Err_USD": float(np.mean(np.abs(est_it - true_it_cost))),
@@ -169,6 +216,13 @@ def main():
         for method, grp in sub_df.groupby("Method", sort=False):
             summary_rows.append({
                 "Subset": subset_name,
+                "Physics_Mode": args.physics_mode,
+                **({
+                    "Replay_MAE_USD": grp["Replay_MAE"].mean(),
+                    "Replay_Top1_Pct": 100 * grp["Replay_Top1"].mean(),
+                    "Replay_Regret_USD": grp["Replay_Regret"].mean(),
+                    "Replay_Pairs_With_Violation_Pct": grp["Replay_Any_Violation_Pct"].mean(),
+                } if args.physics_mode == "cooling_v3" else {}),
                 "Method": method,
                 "Num_Tasks": len(grp),
                 "MAE_USD": float(grp["IT_Abs_Err_USD"].mean()),
@@ -185,7 +239,7 @@ def main():
         out_path = ROOT / out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_df.to_csv(out_path, index=False, float_format="%.6f")
-    print(f"\nSaved physical shadow-price accuracy table to: {out_path}\n", flush=True)
+    print(f"\nSaved shadow-price diagnostics to: {out_path}\n", flush=True)
     print(out_df.to_string(index=False), flush=True)
 
 

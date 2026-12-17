@@ -92,11 +92,13 @@ class SustainDC(gym.Env):
                                              datacenter_capacity_mw=self.datacenter_capacity_mw, dc_config_file=self.dc_config_file, add_cpu_usage=False, total_cores=self.total_cores, total_gpus=self.total_gpus, dc_memory_GB=self.total_mem_GB, physics_mode=self.physics_mode)
         self.use_mpc_control: bool = env_config.get("use_mpc_control", False)
         if self.use_mpc_control:
-            if self.physics_mode != "calibrated":
+            if self.physics_mode not in ("calibrated", "cooling_v3"):
                 raise ValueError("MPC control requires calibrated physics")
             self.rated_it_kw = self.dc_env._it_rated_w / 1000.0
             self.thermal_model = ThermalModel(**env_config.get("mpc_thermal", {}))
             self.zone_temperature_c = self.thermal_model.initial_c
+            if self.physics_mode == "cooling_v3":
+                self.dc_env.cooling.reset(self.zone_temperature_c)
             from algorithms.lower_convex_mpc import LowerConvexMPC
 
             self.continuous_battery = ContinuousBattery(self.rated_it_kw)
@@ -345,6 +347,8 @@ class SustainDC(gym.Env):
         try:
             self.dc_env.set_ambient_temp(temp, wet_bulb)
             _, self.dc_info = self.dc_env.reset(seed=seed) # Pass seed
+            if self.use_mpc_control and self.physics_mode == "cooling_v3":
+                self.dc_env.cooling.reset(self.zone_temperature_c)
             bat_s, self.bat_info = self.bat_env.reset(seed=seed) # Pass seed
         except Exception as e:
             print(f"ERROR during sub-env reset in DC {self.dc_id}: {e}")
@@ -523,12 +527,20 @@ class SustainDC(gym.Env):
 
     def _perform_mpc_actions(self, ci_g_per_kwh, price_usd_per_mwh):
         solution, elapsed_ms, solve_ms = self.lower_mpc.control(self)
-        setpoint = float(np.clip(solution.setpoint_c[0], 18.0, 26.5))
-        _, _, self.dc_terminated, self.dc_truncated, self.dc_info = self.dc_env.step(setpoint)
+        if self.physics_mode == "cooling_v3":
+            # Keep the previous interface's setpoint as a diagnostic inlet target.
+            setpoint = float(solution.zone_c[0])
+            _, _, self.dc_terminated, self.dc_truncated, self.dc_info = self.dc_env.step(
+                setpoint, cooling_kw=float(solution.cooling_kw[0]))
+            self.zone_temperature_c = self.dc_info["dc_zone_temperature_c"]
+            self.dc_info["dc_mpc_predicted_hvac_kw"] = float(solution.hvac_kw[0])
+        else:
+            setpoint = float(np.clip(solution.setpoint_c[0], 18.0, 26.5))
+            _, _, self.dc_terminated, self.dc_truncated, self.dc_info = self.dc_env.step(setpoint)
+            self.zone_temperature_c = self.thermal_model.advance(
+                self.zone_temperature_c, setpoint, self.dc_info["dc_ITE_total_power_kW"], self.rated_it_kw,
+            )
         self.current_crac_setpoint = setpoint
-        self.zone_temperature_c = self.thermal_model.advance(
-            self.zone_temperature_c, setpoint, self.dc_info["dc_ITE_total_power_kW"], self.rated_it_kw,
-        )
         self.dc_info.update({
             "dc_zone_temperature_c": self.zone_temperature_c,
             "dc_mpc_predicted_zone_c": float(solution.zone_c[0]),
@@ -602,6 +614,8 @@ class SustainDC(gym.Env):
         try:
             _, _, self.dc_terminated, self.dc_truncated, self.dc_info = self.dc_env.step(self.current_crac_setpoint)
         except Exception as e:
+            if self.physics_mode == "cooling_v3":
+                raise
             print(f"ERROR during dc_env.step in DC {self.dc_id}: {e}")
             # Handle error state? Maybe set default info?
             self.dc_info = self.dc_info or {} # Ensure dc_info exists

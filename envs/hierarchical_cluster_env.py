@@ -61,6 +61,7 @@ class HierarchicalClusterEnv:
         sim_config: Optional[dict] = None,
         dc_configs: Optional[List[dict]] = None,
         *,
+        physics_mode: Optional[str] = None,
         start_utc: str = "2023-08-01 05:00:00",
         start_windows_utc: Optional[Sequence[str]] = None,
         duration_days: Optional[int] = None,
@@ -91,6 +92,10 @@ class HierarchicalClusterEnv:
             raise ValueError(f"Unsupported credit_mode: {credit_mode}")
 
         self.sim_config = dict(sim_config)
+        if physics_mode is not None:
+            self.sim_config["physics_mode"] = physics_mode
+        if self.sim_config["physics_mode"] == "cooling_v3" and self.sim_config["timestep_minutes"] != 15:
+            raise ValueError("cooling_v3 requires 15-minute steps")
         self.use_lower_mpc = bool(use_lower_mpc)
         self.use_shadow_price = bool(use_shadow_price)
         self.use_state_sp = bool(self.use_shadow_price if use_state_sp is None else use_state_sp)
@@ -169,6 +174,8 @@ class HierarchicalClusterEnv:
         self.rated_it_kw = np.array([dc.dc_env._it_rated_w / 1000.0 for dc in self.dcs], dtype=np.float64)
 
         self.thermal = ThermalModel()
+        if self.sim_config["physics_mode"] == "cooling_v3":
+            self.thermal = replace(self.thermal, maximum_c=27.0 - self.dcs[0].dc_env.cooling.p.hotspot_k)
         self._precompute_tx_tables()
         self._calibrate_task_power_slopes()
 
@@ -259,6 +266,9 @@ class HierarchicalClusterEnv:
             f_list = [100.0] * n_racks
 
             def _eval(cpu_l, gpu_l, mem_l):
+                if dc.dc_env.physics_mode == "cooling_v3":
+                    return dc.dc_env.cooling.components(
+                        np.array([cpu_l[0], mem_l[0], gpu_l[0]]) / 100, 22.0)
                 res = dc_model.compute_datacenter_IT_load_outlet_temp(
                     ITE_load_pct_list=cpu_l,
                     CRAC_setpoint=22.0,
@@ -293,6 +303,8 @@ class HierarchicalClusterEnv:
         self.deferred_phys_causes = Counter()
         self.deferred_unique_ids = set()
         self.zone_temperatures: List[float] = []
+        self.min_inlet_samples = []
+        self.max_inlet_samples = []
         self.setpoints: List[float] = []
         self.soc_values: List[float] = []
         self.step_times_ms: List[float] = []
@@ -1036,15 +1048,24 @@ class HierarchicalClusterEnv:
                 self.last_soc[idx] = soc
                 self.soc_values.append(soc)
             else:
-                self.last_zone_temp[idx] = self.thermal.advance(
-                    self.last_zone_temp[idx], setpoint, it_kw, self.rated_it_kw[idx]
-                )
+                if "dc_zone_temperature_c" in dc_info:
+                    self.last_zone_temp[idx] = dc_info["dc_zone_temperature_c"]
+                else:
+                    self.last_zone_temp[idx] = self.thermal.advance(
+                        self.last_zone_temp[idx], setpoint, it_kw, self.rated_it_kw[idx]
+                    )
                 inst_pue = facility_kw / max(it_kw, 1e-6)
                 sp_val = (price_kwh + self.carbon_price * ci_kg) * inst_pue
                 self.last_shadow_price[idx] = sp_val
                 self.last_shadow_price_traj[idx] = sp_val
 
             self.zone_temperatures.append(float(self.last_zone_temp[idx]))
+            self.min_inlet_samples.append(dc_info.get("dc_min_inlet_c", self.last_zone_temp[idx]))
+            self.max_inlet_samples.append(dc_info.get("dc_max_inlet_c", self.last_zone_temp[idx]))
+            if "dc_mpc_predicted_hvac_kw" in dc_info:
+                self.totals["hvac_kwh"] += dc_info["dc_HVAC_total_power_kW"] * self.dt_h
+                self.totals["hvac_abs_err_kwh"] += abs(
+                    dc_info["dc_mpc_predicted_hvac_kw"] - dc_info["dc_HVAC_total_power_kW"]) * self.dt_h
 
             for task in common["tasks_finished_this_step_objects"]:
                 self.totals["finished"] += 1
@@ -1169,7 +1190,7 @@ class HierarchicalClusterEnv:
         backlog_liability_usd = rem_backlog_it_kwh * avg_pue * mean_eff_price
         work_and_soc_adjusted_cost_usd = soc_adjusted_cost_usd + backlog_liability_usd
 
-        overshoot = np.asarray(self.zone_temperatures, dtype=np.float64) - self.thermal.maximum_c
+        overshoot = np.asarray(self.max_inlet_samples, dtype=np.float64) - self.thermal.maximum_c
         overshoot = overshoot[overshoot > 1e-7]
         quartiles = np.quantile(overshoot, [0.25, 0.5, 0.75]) if overshoot.size else [None, None, None]
 
@@ -1178,6 +1199,13 @@ class HierarchicalClusterEnv:
 
         return {
             "Scenario": scenario,
+            "Physics_Mode": self.sim_config["physics_mode"],
+            "Zone_Upper_Limit_C": self.thermal.maximum_c,
+            "Cold_Violation_Count": int(np.sum(np.asarray(self.min_inlet_samples) < 18 - 1e-7)),
+            "Min_Inlet_Sample_C": min(self.min_inlet_samples, default=None),
+            "Max_Inlet_Sample_C": max(self.max_inlet_samples, default=None),
+            "MPC_HVAC_WAPE_Pct": (100 * self.totals["hvac_abs_err_kwh"] / self.totals["hvac_kwh"]
+                                  if self.totals["hvac_kwh"] else None),
             "Upper_Strategy": upper_strategy,
             "Carbon_Price_USD_per_kg": self.carbon_price,
             "Steps": self.step_idx,

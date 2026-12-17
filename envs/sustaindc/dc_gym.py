@@ -85,6 +85,11 @@ class dc_gymenv(gym.Env):
         # Check if the data center has GPUs
         self.has_gpus = self.dc.has_gpus
         self._it_rated_w = None
+        if physics_mode == "cooling_v3":
+            from .cooling_v3 import CoolingPlant
+            self.cooling = CoolingPlant(self.DC_Config)
+            self._it_rated_w = 1000 * self.cooling.rated
+            self.has_gpus = self.DC_Config.total_gpus > 0
         if self.physics_mode == "calibrated":
             res_rated = self.dc.compute_datacenter_IT_load_outlet_temp(
                 ITE_load_pct_list=[100.0] * self.DC_Config.NUM_RACKS,
@@ -134,6 +139,8 @@ class dc_gymenv(gym.Env):
         """
 
         super().reset(seed=self.seed)
+        if self.physics_mode == "cooling_v3":
+            self.cooling.reset()
 
         self.CRAC_Fan_load, self.CRAC_cooling_load, self.Compressor_load, self.CW_pump_load, self.CT_pump_load = None, None, None, None, None
         # self.HVAC_load = self.ranges['Facility Total HVAC Electricity Demand Rate(Whole Building)'][0]
@@ -185,7 +192,7 @@ class dc_gymenv(gym.Env):
         )
         return it_kw + hvac_w / 1000.0
 
-    def step(self, raw_curr_stpt):
+    def step(self, raw_curr_stpt, *, cooling_kw=None):
         """
         Makes an environment step in`dc_gymenv.
 
@@ -199,6 +206,13 @@ class dc_gymenv(gym.Env):
             info (dict): A dictionary that containing additional information about the environment state
         """
         self.raw_curr_stpt = raw_curr_stpt
+        if self.physics_mode == "cooling_v3":
+            loads = (self.cpu_load_frac, self.mem_load_frac, self.gpu_load_frac)
+            self.info = self.cooling.step(loads, self.ambient_temp, self.wet_bulb,
+                                          raw_curr_stpt, cooling_kw)
+            self.HVAC_load = self.info["dc_HVAC_total_power_kW"] * 1000
+            self.water_usage = self.info["dc_water_usage"]
+            return None, 0, False, False, self.info
     
         # Prepare load percentages for all racks
         ITE_load_pct_list = [self.cpu_load_frac*100 for i in range(self.DC_Config.NUM_RACKS)]

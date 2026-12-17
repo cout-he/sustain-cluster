@@ -37,6 +37,7 @@ def parse_args():
     parser.add_argument("--episodes", type=int, default=60, help="Number of 7-day training episodes.")
     parser.add_argument("--lr-decay-episodes", type=int, default=None, help="Episodes over which LR decays to min-lr (defaults to --episodes).")
     parser.add_argument("--eval-every", type=int, default=5, help="Deterministic validation interval (episodes).")
+    parser.add_argument("--physics-mode", choices=["calibrated", "cooling_v3"], default="calibrated")
     parser.add_argument("--seed", type=int, default=123, help="Random seed.")
     parser.add_argument("--start-utc", type=str, default="2023-08-01 05:00:00", help="Default single-window episode start UTC.")
     parser.add_argument("--train-windows-utc", type=str, default=None, help="Optional comma-separated training window start UTCs.")
@@ -90,6 +91,9 @@ def main():
         mpc_tag = "mpc" if args.use_lower_mpc else "nompc"
         tag = f"hrl_{mpc_tag}_{sp_tag}_{args.credit_mode}_c{int(round(args.carbon_price * 100)):03d}_s{args.seed}"
 
+        if args.physics_mode != "calibrated":
+            tag = f"{args.physics_mode}_{tag}"
+
     ckpt_dir = ROOT / args.output_dir / tag
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     curve_path = Path(args.curve_csv) if args.curve_csv else (ROOT / "experiment_reports" / f"ppo_train_curve_{tag}.csv")
@@ -98,6 +102,7 @@ def main():
     curve_path.parent.mkdir(parents=True, exist_ok=True)
 
     env_flags = {
+        "physics_mode": args.physics_mode,
         "use_lower_mpc": bool(args.use_lower_mpc),
         "use_shadow_price": bool(args.use_shadow_price),
         "use_state_sp": bool(eff_state_sp),
@@ -228,6 +233,11 @@ def main():
 
         rec = {
             "episode": ep,
+            "physics_mode": args.physics_mode,
+            "train_hvac_wape_pct": train_summary["MPC_HVAC_WAPE_Pct"],
+            "train_min_sample_c": train_summary["Min_Inlet_Sample_C"],
+            "train_max_sample_c": train_summary["Max_Inlet_Sample_C"],
+            "train_cold_violations": train_summary["Cold_Violation_Count"],
             "train_window_utc": train_win_iso,
             "val_window_utc": val_start_utc,
             "lr": cur_lr,

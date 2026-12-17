@@ -57,6 +57,9 @@ class MPCSolution:
     power_dual_trajectory: np.ndarray = None
     thermal_sensitivity_trajectory: np.ndarray = None
     marginal_pue_trajectory: np.ndarray = None
+    cooling_kw: np.ndarray = None  # gross coil kW thermal, cooling_v3 only
+    hvac_kw: np.ndarray = None
+    server_mass_c: np.ndarray = None
 
 
 class LowerConvexMPC:
@@ -71,8 +74,9 @@ class LowerConvexMPC:
         self.rated_it_kw = plant._it_rated_w / 1000.0
         self.offsets = np.arange(horizon)
         self.recent_loads = None
-        self._build_lp_structure()
-        self._build_projected_structure()
+        if getattr(plant, "physics_mode", None) != "cooling_v3":
+            self._build_lp_structure()
+            self._build_projected_structure()
 
     def _build_lp_structure(self):
         h = self.horizon
@@ -384,6 +388,9 @@ class LowerConvexMPC:
         )
 
     def solve(self, forecast, zone_c, energy_kwh, *, first_it_delta_kw=0.0, it_delta_kw=None):
+        if getattr(self.plant, "physics_mode", None) == "cooling_v3":
+            from algorithms.cooling_mpc import solve_cooling
+            return solve_cooling(self, forecast, zone_c, energy_kwh, first_it_delta_kw, it_delta_kw)
         h = self.horizon
         dt = self.battery.timestep_h
         t = self.thermal

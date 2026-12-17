@@ -33,6 +33,8 @@ def _compute_rbc_remaining_backlog_it_kwh(cluster: DatacenterClusterManager, end
         f = [100.0] * n_racks
 
         def _p_kw(c_l, g_l, m_l):
+            if dc.dc_env.physics_mode == "cooling_v3":
+                return dc.dc_env.cooling.components(np.array([c_l[0], m_l[0], g_l[0]]) / 100, 22.0)
             res = dc_model.compute_datacenter_IT_load_outlet_temp(
                 ITE_load_pct_list=c_l,
                 CRAC_setpoint=22.0,
@@ -108,10 +110,14 @@ def run_rbc_baseline(
     cluster.reset(seed=seed)
 
     thermal = ThermalModel()
+    if sim_config["physics_mode"] == "cooling_v3":
+        first = next(iter(cluster.datacenters.values()))
+        thermal = ThermalModel(maximum_c=27.0 - first.dc_env.cooling.p.hotspot_k)
     zone = dict.fromkeys(cluster.datacenters, thermal.initial_c)
     totals = Counter()
     sla_causes = Counter()
     zone_temperatures, setpoints, soc_values = [], [], []
+    minima, maxima = [], []
     step_times, mpc_times, solve_times, temp_errors, eff_prices = [], [], [], [], []
     init_stored = (
         sum(dc.continuous_battery.capacity_kwh * dc.continuous_battery.initial_soc for dc in cluster.datacenters.values())
@@ -163,11 +169,19 @@ def run_rbc_baseline(
                 totals["discharge_steps"] += int(dis > 1e-7)
                 totals["simultaneous_steps"] += int(chg > 1e-7 and dis > 1e-7)
                 soc_values.append(float(bat["bat_soc"]))
+            elif "dc_zone_temperature_c" in dc:
+                zone[name] = float(dc["dc_zone_temperature_c"])
             else:
                 rated_it_kw = cluster.datacenters[name].dc_env._it_rated_w / 1000.0
                 zone[name] = thermal.advance(zone[name], sp, it_kw, rated_it_kw)
 
             zone_temperatures.append(zone[name])
+            minima.append(dc.get("dc_min_inlet_c", zone[name]))
+            maxima.append(dc.get("dc_max_inlet_c", zone[name]))
+            if "dc_mpc_predicted_hvac_kw" in dc:
+                totals["hvac_kwh"] += dc["dc_HVAC_total_power_kW"] * dt_h
+                totals["hvac_abs_err_kwh"] += abs(
+                    dc["dc_mpc_predicted_hvac_kw"] - dc["dc_HVAC_total_power_kW"]) * dt_h
             for task in common["tasks_finished_this_step_objects"]:
                 totals["finished"] += 1
                 if not task.sla_met:
@@ -205,12 +219,19 @@ def run_rbc_baseline(
     rem_backlog_kwh = _compute_rbc_remaining_backlog_it_kwh(cluster, end_time)
     work_soc_adj_cost = soc_adj_cost + rem_backlog_kwh * avg_pue * mean_eff_p
 
-    overshoot = np.asarray(zone_temperatures, dtype=np.float64) - thermal.maximum_c
+    overshoot = np.asarray(maxima, dtype=np.float64) - thermal.maximum_c
     overshoot = overshoot[overshoot > 1e-7]
     quartiles = np.quantile(overshoot, [0.25, 0.5, 0.75]) if overshoot.size else [None, None, None]
 
     return {
         "Scenario": scenario,
+        "Physics_Mode": sim_config["physics_mode"],
+        "Zone_Upper_Limit_C": thermal.maximum_c,
+        "Cold_Violation_Count": int(np.sum(np.asarray(minima) < 18 - 1e-7)),
+        "Min_Inlet_Sample_C": min(minima),
+        "Max_Inlet_Sample_C": max(maxima),
+        "MPC_HVAC_WAPE_Pct": (100 * totals["hvac_abs_err_kwh"] / totals["hvac_kwh"]
+                              if totals["hvac_kwh"] else None),
         "Upper_Strategy": strategy,
         "Carbon_Price_USD_per_kg": carbon_price,
         "Steps": steps,
@@ -291,9 +312,11 @@ def run_shadow_price_greedy(
     use_shadow_price: bool = True,
     use_multi_period_sp: bool = False,
     forecast_noise: float = 0.0,
+    physics_mode: str = "calibrated",
 ) -> dict:
     """Myopic cost-minimizing heuristic under nominal, single-step KKT, or 16-step KKT pricing."""
     env = HierarchicalClusterEnv(
+        physics_mode=physics_mode,
         start_utc=start_utc,
         duration_days=duration_days,
         use_lower_mpc=True,
@@ -335,12 +358,14 @@ def run_lookahead_defer_sp_heuristic(
     carbon_price: float,
     sla_penalty: float,
     forecast_noise: float = 0.0,
+    physics_mode: str = "calibrated",
 ) -> dict:
     """
     Strong spatiotemporal heuristic baseline: combines Lower-MPC KKT shadow prices,
     capacity/deadline feasibility, local overflow deferral, and 4h price+CI lookahead.
     """
     env = HierarchicalClusterEnv(
+        physics_mode=physics_mode,
         start_utc=start_utc,
         duration_days=duration_days,
         use_lower_mpc=True,
@@ -397,6 +422,7 @@ def run_csco_carbon_threshold_heuristic(
     ci_threshold_kg_per_kwh: float = 0.05,
     min_job_minutes_for_shift: float = 30.0,
     forecast_noise: float = 0.0,
+    physics_mode: str = "calibrated",
 ) -> dict:
     """
     Literature baseline: CSCO (Carbon Savings per unit Cost Overhead) + Carbon-Intensity
@@ -404,6 +430,7 @@ def run_csco_carbon_threshold_heuristic(
     coupled with in-step virtual reservation and Lower-Layer Convex MPC.
     """
     env = HierarchicalClusterEnv(
+        physics_mode=physics_mode,
         start_utc=start_utc,
         duration_days=duration_days,
         use_lower_mpc=True,
@@ -496,10 +523,13 @@ def run_ppo_checkpoint(
     sla_penalty: float,
     device: str,
     forecast_noise: float = 0.0,
+    physics_mode: str = "calibrated",
 ) -> dict:
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     saved_flags = dict((payload.get("extra") or {}).get("env_flags") or {})
 
+    if saved_flags.get("physics_mode", "calibrated") != physics_mode:
+        raise ValueError("Checkpoint physics differs from --physics-mode")
     env_kwargs = {
         "use_lower_mpc": saved_flags.get("use_lower_mpc", True if use_lower_mpc is None else use_lower_mpc),
         "use_shadow_price": saved_flags.get("use_shadow_price", True if use_shadow_price is None else use_shadow_price),
@@ -526,6 +556,7 @@ def run_ppo_checkpoint(
             env_kwargs["use_feasibility_mask"] = bool(use_feasibility_mask)
 
     env = HierarchicalClusterEnv(
+        physics_mode=physics_mode,
         start_utc=start_utc,
         duration_days=duration_days,
         carbon_price_usd_per_kg=carbon_price,
@@ -569,7 +600,7 @@ def evaluate_single_window(
                 "CSCO Threshold + MPC (IEEE TC'26)",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                forecast_noise=args.forecast_noise,
+                forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -579,7 +610,7 @@ def evaluate_single_window(
                 "Nominal-Price Greedy + MPC",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                use_shadow_price=False, use_multi_period_sp=False, forecast_noise=args.forecast_noise,
+                use_shadow_price=False, use_multi_period_sp=False, forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -589,7 +620,7 @@ def evaluate_single_window(
                 "Shadow-Price Greedy + MPC",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                use_shadow_price=True, use_multi_period_sp=False, forecast_noise=args.forecast_noise,
+                use_shadow_price=True, use_multi_period_sp=False, forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -599,7 +630,7 @@ def evaluate_single_window(
                 "Multi-Period SP Greedy + MPC",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                use_shadow_price=True, use_multi_period_sp=True, forecast_noise=args.forecast_noise,
+                use_shadow_price=True, use_multi_period_sp=True, forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -609,7 +640,7 @@ def evaluate_single_window(
                 "Lookahead-Defer SP + MPC",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                forecast_noise=args.forecast_noise,
+                forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -628,7 +659,7 @@ def evaluate_single_window(
                 carbon_price=args.carbon_price,
                 sla_penalty=args.sla_penalty,
                 device=args.device,
-                forecast_noise=args.forecast_noise,
+                forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -650,6 +681,7 @@ def parse_args():
     parser.add_argument("--start-utc", type=str, default="2023-08-01 05:00:00")
     parser.add_argument("--eval-windows-utc", type=str, default=None, help="Optional comma-separated held-out test window UTCs.")
     parser.add_argument("--duration-days", type=int, default=7)
+    parser.add_argument("--physics-mode", choices=["calibrated", "cooling_v3"], default="calibrated")
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--carbon-price", type=float, default=0.30)
     parser.add_argument("--sla-penalty", type=float, default=10.0)
@@ -663,7 +695,10 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.physics_mode == "cooling_v3" and args.output_csv == "experiment_reports/v3_hrl_mpc_results.csv":
+        args.output_csv = "experiment_reports/cooling_v3_eval.csv"
     sim_config = load_yaml(ROOT / "configs/env/sim_config_paper.yaml")["simulation"]
+    sim_config["physics_mode"] = args.physics_mode
     sites = load_yaml(ROOT / "configs/env/datacenters.yaml")["datacenters"]
 
     named_ckpts = []
