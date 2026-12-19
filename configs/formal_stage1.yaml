@@ -1,0 +1,17 @@
+# 正式第一阶段对照：30 轮，同框架 COMA 空间反事实，严格隔离多时段 KKT 影子价格 vs 名义价格
+experiment: formal_stage1_v1
+device: cpu
+workers: 2
+seeds: [123]
+episodes: 30
+lr_decay_episodes: 30
+eval_every: 5
+lr: 0.0005
+carbon_price: 0.30
+sla_penalty: 10.0
+
+# 同为 94 维 Masked PPO + 16 步 LP-MPC (Cooling V3) + COMA 条件空间反事实信用分配
+# 唯一变量：ppo_site 用 16 步 KKT 影子价格，ppo_site_nominal 用名义电价+碳价
+policies: [ppo_site, ppo_site_nominal]
+# 全部 7 个规则对照基线
+baselines: [local, lowest_price, lowest_ci, delayed_greedy, carbon_window, nominal_greedy, sp_greedy]

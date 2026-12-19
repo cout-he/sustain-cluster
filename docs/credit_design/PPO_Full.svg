@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1030" viewBox="0 0 1400 1030"><title>PPO Full 多站点调度流程</title><style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC","PingFang SC",sans-serif}</style>
+<defs><marker id="a185A90" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10Z" fill="#185A90"/></marker></defs>
+<defs><marker id="a00746B" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10Z" fill="#00746B"/></marker></defs>
+<defs><marker id="aA9501C" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10Z" fill="#A9501C"/></marker></defs>
+<defs><marker id="a435D71" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10Z" fill="#435D71"/></marker></defs>
+<rect x="0" y="0" width="1400" height="1030" rx="0" fill="white" stroke="none" stroke-width="2"/>
+<text x="62" y="68" text-anchor="start" font-size="42" font-weight="700" fill="#142D46">PPO Full 的多数据中心调度流程</text>
+<rect x="1110" y="27" width="230" height="54" rx="27" fill="#E9F2FA" stroke="none" stroke-width="2"/>
+<text x="1225" y="63" text-anchor="middle" font-size="23" font-weight="700" fill="#185A90">当前模型  ·  5 轮</text>
+<text x="64" y="116" text-anchor="start" font-size="23" font-weight="400" fill="#435D71">5 个异构数据中心     /     15 分钟决策一次     /     MPC 预测 16 步（4 小时）</text>
+<path d="M905 108H970" stroke="#185A90" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a185A90)"/>
+<text x="985" y="116" text-anchor="start" font-size="21" font-weight="400" fill="#435D71">运行流程</text>
+<path d="M1134 108H1199" stroke="#00746B" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a00746B)" stroke-dasharray="9 9"/>
+<text x="1215" y="116" text-anchor="start" font-size="21" font-weight="400" fill="#435D71">训练信号</text>
+<path d="M62 146H1338" stroke="#D6E1E9" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none" />
+<text x="114" y="195" text-anchor="start" font-size="26" font-weight="700" fill="#185A90">下层   /   各站点独立执行物理优化</text>
+<rect x="112" y="221" width="328" height="156" rx="16" fill="#F1F7FC" stroke="#B9D0E1" stroke-width="2"/>
+<text x="276" y="268" text-anchor="middle" font-size="28" font-weight="700" fill="#185A90">站点运行状态</text>
+<text x="276" y="312" text-anchor="middle" font-size="22" font-weight="400" fill="#142D46">IT 负载、温度与电池电量</text>
+<text x="276" y="346" text-anchor="middle" font-size="22" font-weight="400" fill="#142D46">电价、碳强度与天气</text>
+<rect x="508" y="221" width="348" height="156" rx="16" fill="#F1F7FC" stroke="#B9D0E1" stroke-width="2"/>
+<text x="682" y="268" text-anchor="middle" font-size="28" font-weight="700" fill="#185A90">线性规划 MPC</text>
+<text x="682" y="312" text-anchor="middle" font-size="22" font-weight="400" fill="#142D46">联合优化制冷与充放电</text>
+<text x="682" y="346" text-anchor="middle" font-size="22" font-weight="400" fill="#142D46">执行首步，滚动更新</text>
+<rect x="924" y="221" width="364" height="156" rx="16" fill="#F1F7FC" stroke="#B9D0E1" stroke-width="2"/>
+<text x="1106" y="268" text-anchor="middle" font-size="28" font-weight="700" fill="#185A90">多时段 KKT 影子价格</text>
+<text x="1106" y="312" text-anchor="middle" font-size="22" font-weight="400" fill="#142D46">新增 IT 用电的边际成本</text>
+<text x="1106" y="346" text-anchor="middle" font-size="22" font-weight="400" fill="#142D46">上个时段的价格序列前移一步</text>
+<path d="M442 299H503" stroke="#185A90" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a185A90)"/>
+<path d="M858 299H919" stroke="#185A90" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a185A90)"/>
+<path d="M112 849H70Q51 849 51 830V318Q51 299 70 299H107" stroke="#185A90" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a185A90)"/>
+<path d="M1288 299H1328Q1349 299 1349 320V828Q1349 849 1328 849H1292" stroke="#185A90" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a185A90)"/>
+<g transform="translate(51,575) rotate(-90)">
+<rect x="-128" y="-21" width="256" height="42" rx="0" fill="white" stroke="none" stroke-width="2"/>
+<text x="0" y="8" text-anchor="middle" font-size="22" font-weight="700" fill="#185A90">任务派发与负载变化</text>
+</g>
+<g transform="translate(1349,575) rotate(90)">
+<rect x="-128" y="-21" width="256" height="42" rx="0" fill="white" stroke="none" stroke-width="2"/>
+<text x="0" y="8" text-anchor="middle" font-size="22" font-weight="700" fill="#185A90">经济影子价格特征</text>
+</g>
+<path d="M276 378V466" stroke="#00746B" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a00746B)" stroke-dasharray="9 9"/>
+<path d="M1106 378V466" stroke="#00746B" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a00746B)" stroke-dasharray="9 9"/>
+<rect x="315" y="396" width="770" height="54" rx="16" fill="white" stroke="none" stroke-width="2"/>
+<text x="700" y="434" text-anchor="middle" font-size="25" font-weight="700" fill="#00746B">训练时分别评价执行时机和站点选择</text>
+<rect x="112" y="471" width="566" height="205" rx="16" fill="#F4FAF8" stroke="#B0DAD2" stroke-width="2"/>
+<text x="395" y="516" text-anchor="middle" font-size="28" font-weight="700" fill="#00746B">时间信用   /   现在执行还是推迟</text>
+<path d="M148 536h494" stroke="#CAE4DF" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" fill="none" />
+<text x="395" y="574" text-anchor="middle" font-size="23" font-weight="600" fill="#142D46">系统账单 → 奖励重分配 → GAE</text>
+<text x="395" y="614" text-anchor="middle" font-size="22" font-weight="400" fill="#142D46">推迟任务成本预记与冲回，确定的罚款前移</text>
+<text x="395" y="651" text-anchor="middle" font-size="21" font-weight="400" fill="#435D71">PPO Site 跳过奖励重分配</text>
+<rect x="722" y="471" width="566" height="205" rx="16" fill="#F4FAF8" stroke="#B0DAD2" stroke-width="2"/>
+<text x="1005" y="516" text-anchor="middle" font-size="28" font-weight="700" fill="#00746B">空间信用   /   派发到哪一站</text>
+<path d="M758 536h494" stroke="#CAE4DF" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" fill="none" />
+<text x="1005" y="574" text-anchor="middle" font-size="23" font-weight="600" fill="#142D46">预计 IT 边际成本 ＋ 传输费及其碳成本</text>
+<text x="1005" y="614" text-anchor="middle" font-size="22" font-weight="400" fill="#142D46">各站优势 ＝ 加权平均成本 − 本站成本</text>
+<text x="1005" y="651" text-anchor="middle" font-size="21" font-weight="400" fill="#435D71">按可行站的条件概率加权，单位为美元</text>
+<path d="M395 678V758" stroke="#00746B" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a00746B)" stroke-dasharray="9 9"/>
+<path d="M1005 678V758" stroke="#00746B" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="none" marker-end="url(#a00746B)" stroke-dasharray="9 9"/>
+<text x="700" y="731" text-anchor="middle" font-size="23" font-weight="700" fill="#00746B">共同更新同一个策略</text>
+<rect x="112" y="763" width="1176" height="174" rx="16" fill="#EAF2FA" stroke="#A6C5DF" stroke-width="2"/>
+<text x="700" y="809" text-anchor="middle" font-size="30" font-weight="700" fill="#185A90">上层   /   多任务 Masked PPO</text>
+<text x="700" y="855" text-anchor="middle" font-size="24" font-weight="600" fill="#142D46">任务与站点状态   →   资源和 SLA 掩码   →   推迟或派往 5 个站点之一   →   更新虚拟资源</text>
+<text x="700" y="904" text-anchor="middle" font-size="23" font-weight="400" fill="#435D71">Actor   94 → 128 → 128 → 6　　｜　　Critic   65 → 128 → 128 → 1</text>
+<text x="700" y="991" text-anchor="middle" font-size="22" font-weight="400" fill="#435D71">执行时按任务顺序决策。两类信用只用于训练，不会增加推理时的动作数量。</text>
+</svg>

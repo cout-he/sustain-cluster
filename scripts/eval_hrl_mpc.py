@@ -23,22 +23,23 @@ from utils.config_loader import load_yaml
 
 
 def _compute_rbc_remaining_backlog_it_kwh(cluster: DatacenterClusterManager, end_time: pd.Timestamp) -> float:
-    """Estimate committed remaining IT kWh of unfinished tasks at episode boundary for RBC runs."""
+    """Estimate committed remaining IT kWh of all unfinished tasks (running + pending + in-transit) at episode boundary."""
     rem_kwh = 0.0
-    for dc in cluster.datacenters.values():
+    task_kw_fns = {}
+    for dc_name, dc in cluster.datacenters.items():
         dc_model = dc.dc_env.dc
         n_racks = dc.dc_env.DC_Config.NUM_RACKS
         has_gpus = bool(dc.dc_env.has_gpus)
         z = [0.0] * n_racks
         f = [100.0] * n_racks
 
-        def _p_kw(c_l, g_l, m_l):
-            if dc.dc_env.physics_mode == "cooling_v3":
-                return dc.dc_env.cooling.components(np.array([c_l[0], m_l[0], g_l[0]]) / 100, 22.0)
-            res = dc_model.compute_datacenter_IT_load_outlet_temp(
+        def _p_kw(c_l, g_l, m_l, _dc=dc, _dc_model=dc_model, _has_gpus=has_gpus):
+            if _dc.dc_env.physics_mode == "cooling_v3":
+                return _dc.dc_env.cooling.components(np.array([c_l[0], m_l[0], g_l[0]]) / 100, 22.0)
+            res = _dc_model.compute_datacenter_IT_load_outlet_temp(
                 ITE_load_pct_list=c_l,
                 CRAC_setpoint=22.0,
-                GPU_load_pct_list=g_l if has_gpus else None,
+                GPU_load_pct_list=g_l if _has_gpus else None,
                 MEMORY_load_pct_list=m_l,
             )
             if len(res) == 5:
@@ -57,15 +58,22 @@ def _compute_rbc_remaining_backlog_it_kwh(cluster: DatacenterClusterManager, end
         km = max(0.0, m1 - m0) / max(dc.total_mem_GB, 1.0)
         kf = max(0.0, max(f1c, f1g) - f0)
 
-        def _task_kw(t):
-            ef = max(t.cores_req / max(dc.total_cores, 1.0), t.gpu_req / max(dc.total_gpus, 1.0))
-            return t.cores_req * kc + t.gpu_req * kg + t.mem_req * km + ef * kf
+        def _task_kw(t, _dc=dc, _kc=kc, _kg=kg, _km=km, _kf=kf):
+            ef = max(t.cores_req / max(_dc.total_cores, 1.0), t.gpu_req / max(_dc.total_gpus, 1.0))
+            return t.cores_req * _kc + t.gpu_req * _kg + t.mem_req * _km + ef * _kf
 
+        task_kw_fns[dc_name] = _task_kw
         for t in dc.running_tasks:
             if t.finish_time is not None and t.finish_time > end_time:
                 rem_kwh += _task_kw(t) * ((t.finish_time - end_time).total_seconds() / 3600.0)
         for t in dc.pending_tasks:
             rem_kwh += _task_kw(t) * (float(t.duration) / 60.0)
+
+    # Match HierarchicalClusterEnv._compute_remaining_backlog_it_kwh by including in-transit tasks
+    for _, t, dc_name in cluster.in_transit_tasks:
+        fn = task_kw_fns.get(dc_name)
+        if fn is not None:
+            rem_kwh += fn(t) * (float(t.duration) / 60.0)
     return rem_kwh
 
 
@@ -311,6 +319,7 @@ def run_shadow_price_greedy(
     sla_penalty: float,
     use_shadow_price: bool = True,
     use_multi_period_sp: bool = False,
+    nominal_pue: float = 1.0,
     forecast_noise: float = 0.0,
     physics_mode: str = "calibrated",
 ) -> dict:
@@ -322,6 +331,9 @@ def run_shadow_price_greedy(
         use_lower_mpc=True,
         use_shadow_price=use_shadow_price,
         use_multi_period_sp=use_multi_period_sp,
+        align_single_step_sp=True,
+        nominal_pue=nominal_pue,
+        use_dynamic_sla_mask=True,
         use_feasibility_mask=True,
         carbon_price_usd_per_kg=carbon_price,
         sla_penalty_usd=sla_penalty,
@@ -421,20 +433,22 @@ def run_csco_carbon_threshold_heuristic(
     sla_penalty: float,
     ci_threshold_kg_per_kwh: float = 0.05,
     min_job_minutes_for_shift: float = 30.0,
+    csco_pue: Optional[float] = None,
     forecast_noise: float = 0.0,
     physics_mode: str = "calibrated",
 ) -> dict:
     """
-    Literature baseline: CSCO (Carbon Savings per unit Cost Overhead) + Carbon-Intensity
-    Threshold + Short-Job Stampede Filtering (Hanafy & Sukprasert et al., IEEE Trans. Computers 2026),
-    coupled with in-step virtual reservation and Lower-Layer Convex MPC.
+    Project-specific threshold rule. Retain the legacy function name for callers.
+    It uses net carbon value in dollars, not Hanafy et al.'s CS(%)/CO(%) ratio.
     """
+    pue_nom = float(csco_pue) if csco_pue is not None else (1.42 if physics_mode == "cooling_v3" else 1.23)
     env = HierarchicalClusterEnv(
         physics_mode=physics_mode,
         start_utc=start_utc,
         duration_days=duration_days,
         use_lower_mpc=True,
         use_shadow_price=False,
+        nominal_pue=pue_nom,
         use_dynamic_sla_mask=True,
         use_feasibility_mask=True,
         carbon_price_usd_per_kg=carbon_price,
@@ -445,7 +459,6 @@ def run_csco_carbon_threshold_heuristic(
     )
     ctx = env.reset(seed=seed)
     done = False
-    pue_nom = 1.23
 
     while not done:
         nom_traj = ctx["nominal_price_traj"]
@@ -467,7 +480,7 @@ def run_csco_carbon_threshold_heuristic(
             co2_kg = ci_now * it_kwh + (bw * TX_KWH_PER_GB * ci_now[origin_idx])
             co2_kg[origin_idx] = ci_now[origin_idx] * it_kwh[origin_idx]
 
-            # Short-job stampede filter (Hanafy IEEE TC 2026): keep short tasks local if local fits
+            # Project rule: keep short tasks local if local fits.
             if float(task.duration) < min_job_minutes_for_shift and dc_mask[origin_idx]:
                 act = origin_idx + 1
             else:
@@ -479,7 +492,7 @@ def run_csco_carbon_threshold_heuristic(
                 ):
                     act = 0
                 elif dc_mask[origin_idx]:
-                    # Spatial CSCO: only migrate to j if CI gain >= threshold AND marginal abatement cost <= carbon_price
+                    # Require a CI improvement and positive net carbon value.
                     best_j = origin_idx
                     best_score = 0.0
                     base_elec = elec_dollars[origin_idx]
@@ -506,7 +519,7 @@ def run_csco_carbon_threshold_heuristic(
             actions.append(act)
         ctx, _, done, _ = env.step(actions, ctx)
 
-    return env.get_episode_summary(scenario=scenario, upper_strategy="csco_threshold_2026", seed=seed)
+    return env.get_episode_summary(scenario=scenario, upper_strategy="project_net_carbon_threshold", seed=seed)
 
 
 def run_ppo_checkpoint(
@@ -537,11 +550,17 @@ def run_ppo_checkpoint(
         "use_credit_sp": saved_flags.get("use_credit_sp", use_shadow_price),
         "keep_phys_state_without_sp": saved_flags.get("keep_phys_state_without_sp", False),
         "use_multi_period_sp": saved_flags.get("use_multi_period_sp", False),
+        "use_credit_multi_period": saved_flags.get("use_credit_multi_period", None),
+        "unified_obs_dim": saved_flags.get("unified_obs_dim", False),
+        "expose_future_env": saved_flags.get("expose_future_env", None),
+        "align_single_step_sp": saved_flags.get("align_single_step_sp", False),
+        "nominal_pue": saved_flags.get("nominal_pue", None),
         "credit_mode": saved_flags.get("credit_mode", "lifecycle"),
         "use_dynamic_sla_mask": saved_flags.get("use_dynamic_sla_mask", False),
         "use_feasibility_mask": saved_flags.get(
             "use_feasibility_mask", True if use_feasibility_mask is None else use_feasibility_mask
         ),
+        "defer_congestion_coef": saved_flags.get("defer_congestion_coef", 0.0),
         "disable_defer_action": saved_flags.get("disable_defer_action", False),
     }
     # Allow explicit caller overrides when saved_flags is absent (v1/v2 checkpoints)
@@ -594,23 +613,24 @@ def evaluate_single_window(
                 )
             )
 
-        print(f"[Eval {start_utc[:10]}] Running CSCO Carbon-Threshold + MPC (IEEE TC'26) ...", flush=True)
+        print(f"[Eval {start_utc[:10]}] Running project net-carbon threshold + MPC ...", flush=True)
         rows.append(
             run_csco_carbon_threshold_heuristic(
-                "CSCO Threshold + MPC (IEEE TC'26)",
+                "Net-carbon threshold + MPC (project heuristic)",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
+                csco_pue=args.csco_pue, forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
-        print(f"[Eval {start_utc[:10]}] Running Nominal-Price Greedy + MPC ...", flush=True)
+        print(f"[Eval {start_utc[:10]}] Running Nominal-Price Greedy + MPC (PUE={args.nominal_pue:.2f}) ...", flush=True)
         rows.append(
             run_shadow_price_greedy(
                 "Nominal-Price Greedy + MPC",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                use_shadow_price=False, use_multi_period_sp=False, forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
+                use_shadow_price=False, use_multi_period_sp=False, nominal_pue=args.nominal_pue,
+                forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -620,7 +640,8 @@ def evaluate_single_window(
                 "Shadow-Price Greedy + MPC",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                use_shadow_price=True, use_multi_period_sp=False, forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
+                use_shadow_price=True, use_multi_period_sp=False, nominal_pue=args.nominal_pue,
+                forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -630,7 +651,8 @@ def evaluate_single_window(
                 "Multi-Period SP Greedy + MPC",
                 start_utc=start_utc, duration_days=args.duration_days,
                 seed=args.seed, carbon_price=args.carbon_price, sla_penalty=args.sla_penalty,
-                use_shadow_price=True, use_multi_period_sp=True, forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
+                use_shadow_price=True, use_multi_period_sp=True, nominal_pue=args.nominal_pue,
+                forecast_noise=args.forecast_noise, physics_mode=args.physics_mode,
             )
         )
 
@@ -685,6 +707,8 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--carbon-price", type=float, default=0.30)
     parser.add_argument("--sla-penalty", type=float, default=10.0)
+    parser.add_argument("--nominal-pue", type=float, default=1.0, help="Explicit PUE factor for Nominal-Price Greedy baseline (matches A0/A1 default 1.0).")
+    parser.add_argument("--csco-pue", type=float, default=None, help="Facility PUE for the project threshold rule (legacy flag).")
     parser.add_argument("--forecast-noise", type=float, default=0.0)
     parser.add_argument("--skip-baselines", type=lambda v: str(v).lower() in ("1", "true", "yes", "y"), default=False)
     parser.add_argument("--use-feasibility-mask", type=lambda v: str(v).lower() in ("1", "true", "yes", "y"), default=True)

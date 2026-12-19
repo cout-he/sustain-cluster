@@ -266,15 +266,10 @@ class SustainDC(gym.Env):
             return False
             
     def set_seed(self, seed=None):
-        """Set the random seed for the environment."""
+        """Set the random seed for the environment (without clobbering external PyTorch RL RNG)."""
         seed = seed or 1
         np.random.seed(seed)
         random.seed(seed)
-        if torch is not None:
-            torch.manual_seed(seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(seed)
-
         self._seed_spaces()
 
     def _seed_spaces(self):

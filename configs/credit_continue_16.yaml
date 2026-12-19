@@ -1,0 +1,17 @@
+# 仅供已有 PPO Site / Full 续训。保留原实验目录、种子和学习率周期。
+experiment: credit_pilot_v1
+device: cpu
+workers: 2
+seeds: [123]
+episodes: 16
+lr_decay_episodes: 30
+eval_every: 1
+lr: 0.0005
+carbon_price: 0.30
+sla_penalty: 10.0
+
+# 两组均为同一 94 维 Actor、同一前向影子价格。full 额外重分配时间奖励。
+policies: [ppo_site, ppo_full]
+# 只有在 validate 阶段运行。两组贪心按相同的成本构成与掩码选站。
+baselines: [nominal_greedy, sp_greedy, lowest_ci]
+

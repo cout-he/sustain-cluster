@@ -1,0 +1,16 @@
+# 实验室服务器配置。首次运行只用训练窗和验证窗。正式测试需单独执行 test。
+experiment: lowcarbon_v1
+device: cpu                 # 仿真与 LP-MPC 主要用 CPU
+workers: 2                  # 同时运行的独立训练进程数，内存不足时改为 1
+seeds: [123]                # 正式多种子示例 [123, 456, 789]
+episodes: 30                # 各策略各自训练的总轮数
+lr_decay_episodes: 30       # 续训时保持原衰减周期
+eval_every: 5
+lr: 0.0005
+carbon_price: 0.30          # USD/kg CO2，保持现有低碳综合目标
+sla_penalty: 10.0           # USD/违约任务
+
+# 名义电价+碳价作对照。主策略使用带碳成本的 16 步 KKT 边际价格。
+# 同样的 Masked PPO、任务顺序、环境、动作和下层 LP-MPC。
+policies: [ppo_nominal, ppo_shadow]
+baselines: [local, lowest_price, lowest_ci, delayed_greedy, carbon_window, sp_greedy, nominal_greedy]

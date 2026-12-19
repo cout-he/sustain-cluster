@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.distributions import Categorical
+from algorithms.split_credit import pack_sites, site_scale, split_surrogate
 
 MASK_NEG_INF = -1e9
 
@@ -61,8 +62,11 @@ class PPOConfig:
     ppo_epochs: int = 8
     minibatch_steps: int = 64
     target_kl: Optional[float] = 0.05
-    task_credit_weight: float = 0.70
-    center_task_advantage: bool = True
+    split_credit: str = "off"
+
+    def __post_init__(self):
+        if self.split_credit not in {"off", "site"}:
+            raise ValueError("Unknown split_credit")
 
 
 class FastNumpyActor:
@@ -140,7 +144,7 @@ class StepRolloutBuffer:
         self.step_task_masks: List[np.ndarray] = []
         self.step_task_acts: List[np.ndarray] = []
         self.step_task_logps: List[np.ndarray] = []
-        self.step_task_life_advs: Optional[List[np.ndarray]] = None
+        self.site_rows: List[np.ndarray] = []
 
     def add_step(
         self,
@@ -170,9 +174,6 @@ class StepRolloutBuffer:
 
     def step_task_counts(self) -> List[int]:
         return [arr.shape[0] for arr in self.step_task_obs]
-
-    def set_task_lifecycle_advantages(self, life_advs: List[np.ndarray]) -> None:
-        self.step_task_life_advs = life_advs
 
     def __len__(self) -> int:
         return len(self.rewards)
@@ -243,6 +244,12 @@ class HRLMPCPPOAgent:
         """Run one full episode of masked virtual-reservation routing + lower-layer MPC."""
         self.fast_actor.sync_from(self.actor)
         buffer = StepRolloutBuffer(self.actor_obs_dim, self.critic_obs_dim, self.act_dim) if collect_buffer else None
+        split = self.config.split_credit
+        multi = matched = remote = routed = 0
+        gap = 0.
+        diagnostics = {}
+        if split != "off" and (env.disable_defer_action or (collect_buffer and deterministic)):
+            raise ValueError("Split credit needs a defer action and stochastic training")
 
         ctx = env.reset(seed=seed) if start_utc is None else env.reset(seed=seed, start_utc=start_utc)
         done = False
@@ -258,16 +265,25 @@ class HRLMPCPPOAgent:
             task_mask_list: List[np.ndarray] = []
             task_act_list: List[int] = []
             task_logp_list: List[float] = []
+            route_probs, costs = [], []
 
             for t_pos, task in enumerate(decision_tasks):
                 obs_i, mask_i, dc_costs_i = env.build_task_obs_and_mask(task, ctx)
                 act_i, logp_i, probs_i = self.fast_actor.act_with_probs(
                     obs_i, self.rng, deterministic=deterministic, mask=mask_i,
                 )
+                if not collect_buffer and act_i > 0 and hasattr(env, "dc_id_to_idx"):
+                    routed += 1
+                    remote += int(act_i - 1 != env.dc_id_to_idx[task.origin_dc_id])
+                    if np.count_nonzero(mask_i[1:]) > 1:
+                        multi += 1
+                        excess = float(dc_costs_i[act_i-1] - min(dc_costs_i[mask_i[1:]]))
+                        gap += excess
+                        matched += int(excess <= 1e-6)
                 if collect_buffer:
-                    env.record_task_decision(
-                        task, act_i, ctx, step_idx, t_pos, mask_i, dc_costs_i, action_probs=probs_i,
-                    )
+                    if split != "off":
+                        route_probs.append(probs_i)
+                        costs.append(dc_costs_i)
                     task_obs_list.append(obs_i)
                     task_mask_list.append(mask_i)
                     task_logp_list.append(logp_i)
@@ -277,16 +293,23 @@ class HRLMPCPPOAgent:
             next_ctx, reward, done, _ = env.step(task_act_list, ctx)
             episode_return += reward
             if collect_buffer:
+                if split != "off":
+                    if costs:
+                        packed = pack_sites(route_probs, costs, task_act_list)
+                    else:
+                        packed = np.empty((0, 2 + 2*env.num_dcs), dtype=np.float32)
+                    buffer.site_rows.append(packed)
                 buffer.add_step(
                     critic_obs, reward, done, value,
                     task_obs_list, task_mask_list, task_act_list, task_logp_list,
                 )
             ctx = next_ctx
 
-        if collect_buffer and self.config.task_credit_weight > 0.0:
-            buffer.set_task_lifecycle_advantages(env.get_task_lifecycle_advantages(buffer.step_task_counts()))
-
-        stats = {"episode_return": episode_return, "steps": env.step_idx}
+        if not collect_buffer and routed:
+            diagnostics.update(eval_remote_pct=100*remote/routed, eval_multi_site_n=multi,
+                               eval_min_cost_pct=100*matched/multi if multi else None,
+                               eval_site_gap_usd=gap/multi if multi else None)
+        stats = {"episode_return": episode_return, "steps": env.step_idx, **diagnostics}
         return buffer, stats
 
     def compute_gae(self, buffer: StepRolloutBuffer) -> Tuple[np.ndarray, np.ndarray]:
@@ -309,54 +332,24 @@ class HRLMPCPPOAgent:
         returns = advantages + np.asarray(values, dtype=np.float32)
         return advantages, returns
 
-    def _compute_combined_task_advantages(
-        self,
-        buffer: StepRolloutBuffer,
-        step_advantages: np.ndarray,
-    ) -> List[np.ndarray]:
-        """
-        Blend per-task KKT counterfactual lifecycle advantages with step-level GAE:
-            A_comb(t, i) = w * norm(A_life(t, i)) + (1 - w) * A_step(t)
-        """
-        w = float(np.clip(self.config.task_credit_weight, 0.0, 1.0))
-        if w <= 0.0 or buffer.step_task_life_advs is None:
-            return [
-                np.full(arr.shape[0], step_advantages[t], dtype=np.float32)
-                for t, arr in enumerate(buffer.step_task_obs)
-            ]
-
-        non_empty = [arr for arr in buffer.step_task_life_advs if arr.size > 0]
-        if not non_empty:
-            return [np.empty((0,), dtype=np.float32) for _ in buffer.step_task_obs]
-
-        flat = np.concatenate(non_empty, axis=0)
-        flat_clipped = np.clip(flat, -20.0, 20.0)
-        if self.config.center_task_advantage:
-            center_val = float(np.mean(flat_clipped))
-            scale_val = max(float(np.std(flat_clipped)), 0.25)
-        else:
-            # Incremental counterfactual credit is already zero-mean centered at state baseline b(s_{t,i}).
-            # Scale by RMS without global mean shift so immediate optimal routing is never shifted negative.
-            center_val = 0.0
-            scale_val = max(float(np.sqrt(np.mean(flat_clipped ** 2))), 0.25)
-
-        combined: List[np.ndarray] = []
-        for t, life_arr in enumerate(buffer.step_task_life_advs):
-            if life_arr.size == 0:
-                combined.append(np.empty((0,), dtype=np.float32))
-            else:
-                norm_life = np.clip((np.clip(life_arr, -20.0, 20.0) - center_val) / scale_val, -5.0, 5.0)
-                combined.append((w * norm_life + (1.0 - w) * step_advantages[t]).astype(np.float32))
-        return combined
-
     def update(self, buffer: StepRolloutBuffer) -> Dict[str, float]:
-        """Vectorized masked PPO update with per-task normalized clipped surrogate."""
+        """Vectorized masked PPO update with optional split spatiotemporal credit."""
         step_advantages, returns = self.compute_gae(buffer)
         adv_std = float(np.std(step_advantages))
         if adv_std > 1e-8:
             step_advantages = (step_advantages - float(np.mean(step_advantages))) / (adv_std + 1e-8)
 
-        task_advs_per_step = self._compute_combined_task_advantages(buffer, step_advantages)
+        task_advs_per_step = [
+            np.full(arr.shape[0], step_advantages[t], dtype=np.float32)
+            for t, arr in enumerate(buffer.step_task_obs)
+        ]
+        diagnostics: Dict[str, float] = {}
+        split = self.config.split_credit != "off"
+        if split:
+            if len(buffer.site_rows) != len(buffer):
+                raise ValueError("Missing conditional site data")
+            scale = site_scale(np.concatenate(buffer.site_rows))
+            diagnostics["credit_site_rms_usd"] = scale
 
         n_steps = len(buffer)
         critic_obs_all = torch.as_tensor(np.asarray(buffer.critic_obs, dtype=np.float32), device=self.device)
@@ -377,6 +370,7 @@ class HRLMPCPPOAgent:
                 old_logp_chunks = []
                 adv_chunks = []
                 weight_chunks = []
+                route_chunks = []
 
                 active_steps = 0
                 for sid in step_ids:
@@ -390,6 +384,8 @@ class HRLMPCPPOAgent:
                     act_chunks.append(buffer.step_task_acts[sid])
                     old_logp_chunks.append(buffer.step_task_logps[sid])
                     adv_chunks.append(task_advs_per_step[sid])
+                    if split:
+                        route_chunks.append(buffer.site_rows[sid])
                     weight_chunks.append(np.full(k_t, 1.0 / k_t, dtype=np.float32))
 
                 step_ids_t = torch.as_tensor(step_ids, dtype=torch.long, device=self.device)
@@ -411,9 +407,14 @@ class HRLMPCPPOAgent:
                     log_ratio = new_logp - mb_old_logp
                     ratio = torch.exp(torch.clamp(log_ratio, -20.0, 20.0))
 
-                    surr1 = ratio * mb_adv
-                    surr2 = torch.clamp(ratio, 1.0 - self.config.clip_eps, 1.0 + self.config.clip_eps) * mb_adv
-                    policy_loss = -torch.sum(mb_w * torch.minimum(surr1, surr2))
+                    if split:
+                        rows = torch.as_tensor(np.concatenate(route_chunks), device=self.device)
+                        surrogate = split_surrogate(masked_logits, mb_acts, mb_adv, rows, self.config.clip_eps, scale)
+                    else:
+                        surr1 = ratio * mb_adv
+                        surr2 = torch.clamp(ratio, 1.0 - self.config.clip_eps, 1.0 + self.config.clip_eps) * mb_adv
+                        surrogate = torch.minimum(surr1, surr2)
+                    policy_loss = -torch.sum(mb_w * surrogate)
                     entropy = torch.sum(mb_w * dist.entropy())
 
                     with torch.no_grad():
@@ -437,12 +438,12 @@ class HRLMPCPPOAgent:
                 if active_steps > 0:
                     self.actor_optimizer.zero_grad()
                     actor_loss.backward()
-                    nn.utils.clip_grad_norm_(self.actor.parameters(), self.config.max_grad_norm)
+                    nn.utils.clip_grad_norm_(self.actor.parameters(), self.config.max_grad_norm, error_if_nonfinite=True)
                     self.actor_optimizer.step()
 
                 self.critic_optimizer.zero_grad()
                 critic_loss.backward()
-                nn.utils.clip_grad_norm_(self.critic.parameters(), self.config.max_grad_norm)
+                nn.utils.clip_grad_norm_(self.critic.parameters(), self.config.max_grad_norm, error_if_nonfinite=True)
                 self.critic_optimizer.step()
 
                 policy_losses.append(float(policy_loss.item()))
@@ -459,17 +460,24 @@ class HRLMPCPPOAgent:
 
         self.fast_actor.sync_from(self.actor)
         return {
+            **diagnostics,
             "policy_loss": float(np.mean(policy_losses)),
             "value_loss": float(np.mean(value_losses)),
             "entropy": float(np.mean(entropies)),
             "approx_kl": float(np.mean(kls)),
             "clip_frac": float(np.mean(clip_fracs)),
+            "kl_early_stop": int(early_stop),
         }
 
     def save(self, path, extra: Optional[dict] = None) -> None:
         payload = {
             "actor_state_dict": self.actor.state_dict(),
             "critic_state_dict": self.critic.state_dict(),
+            "actor_optimizer_state_dict": self.actor_optimizer.state_dict(),
+            "critic_optimizer_state_dict": self.critic_optimizer.state_dict(),
+            "rng_state": self.rng.bit_generator.state,
+            "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
             "actor_obs_dim": self.actor_obs_dim,
             "critic_obs_dim": self.critic_obs_dim,
             "act_dim": self.act_dim,
@@ -479,7 +487,14 @@ class HRLMPCPPOAgent:
         torch.save(payload, path)
 
     @classmethod
-    def load(cls, path, device: str = "auto", seed: int = 123) -> "HRLMPCPPOAgent":
+    def load(
+        cls,
+        path,
+        device: str = "auto",
+        seed: int = 123,
+        *,
+        load_training_state: bool = False,
+    ) -> "HRLMPCPPOAgent":
         payload = torch.load(path, map_location="cpu", weights_only=False)
         valid_keys = set(PPOConfig.__dataclass_fields__.keys())
         cfg_dict = {k: v for k, v in payload["config"].items() if k in valid_keys}
@@ -494,5 +509,25 @@ class HRLMPCPPOAgent:
         )
         agent.actor.load_state_dict(payload["actor_state_dict"])
         agent.critic.load_state_dict(payload["critic_state_dict"])
+        if load_training_state:
+            if "actor_optimizer_state_dict" in payload:
+                agent.actor_optimizer.load_state_dict(payload["actor_optimizer_state_dict"])
+            if "critic_optimizer_state_dict" in payload:
+                agent.critic_optimizer.load_state_dict(payload["critic_optimizer_state_dict"])
+            if "rng_state" in payload and payload["rng_state"] is not None:
+                agent.rng.bit_generator.state = payload["rng_state"]
+            if "torch_rng_state" in payload and payload["torch_rng_state"] is not None:
+                try:
+                    torch.set_rng_state(payload["torch_rng_state"].cpu())
+                except Exception:
+                    pass
+            if (
+                torch.cuda.is_available()
+                and payload.get("cuda_rng_state") is not None
+            ):
+                try:
+                    torch.cuda.set_rng_state_all([s.cpu() for s in payload["cuda_rng_state"]])
+                except Exception:
+                    pass
         agent.fast_actor.sync_from(agent.actor)
         return agent

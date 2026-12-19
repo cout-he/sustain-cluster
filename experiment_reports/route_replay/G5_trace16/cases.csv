@@ -1,0 +1,2 @@
+step,utc,uid,pos,eligible_tasks,sites,gpu_req,duration_min,gpu_util,pending_before,actor_site,repeated,best_site,actor_regret_usd,other_sla_range,other_pending_range,sp_pick,sp_rho,sp_regret_usd,sp_top1,nominal_pick,nominal_rho,nominal_regret_usd,nominal_top1
+136,2023-08-13T15:00:00+00:00,29124,669,332,4,41.06552202041241,340.96500000000003,0.359776989201923,4,DC1,1,DC5,9.899966928479444,2,2,DC1,-0.7999999999999999,9.899966928479444,0,DC1,-1.0,9.899966928479444,0

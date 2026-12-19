@@ -7,7 +7,7 @@ from algorithms.lower_convex_mpc import MPCSolution
 
 
 def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw,
-                  *, power_model="default", first_band=None):
+                  *, power_model="default", first_band=None, compute_carbon=False):
     """Optional audit models leave the production control path unchanged.
 
     'affine' fits a separate line to each weather-dependent physical curve.
@@ -16,6 +16,8 @@ def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw,
     """
     if power_model not in ("default", "affine", "split"):
         raise ValueError(power_model)
+    if compute_carbon and power_model != "default":
+        raise ValueError("Carbon sensitivity is defined for the production LP only")
     plant, battery, h = mpc.plant.cooling, mpc.battery, mpc.horizon
     dt = battery.timestep_h
     if dt != plant.dt:
@@ -164,6 +166,13 @@ def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw,
     heat += (lo_mu - hi_mu) @ guard[:, 2] / dt
     factor = np.full(h, plant.electric_factor)
     shadow = direct * factor + heat
+    carbon = net_carbon = None
+    if compute_carbon:
+        from algorithms.marginal_carbon import marginal_emissions
+        carbon, net_carbon = marginal_emissions(
+            A, U, result, ix[:, grid], forecast.carbon_kg_per_kwh,
+            plant.electric_factor, tmat[:, 2], guard[:, 2],
+            ix[-1, soc], dt, battery.discharge_efficiency)
     return MPCSolution(
         setpoint_c=x[:, air].copy(), zone_c=x[:, air], grid_kw=x[:, grid],
         energy_kwh=x[:, soc], charge_kw=x[:, charge], discharge_kw=x[:, discharge],
@@ -172,7 +181,8 @@ def solve_cooling(mpc, forecast, zone, energy, first_it_delta_kw, it_delta_kw,
         thermal_sensitivity=heat[0], marginal_pue=factor[0], shadow_price=shadow[0],
         shadow_price_trajectory=shadow, power_dual_trajectory=direct,
         thermal_sensitivity_trajectory=heat, marginal_pue_trajectory=factor,
-        cooling_kw=x[:, q], hvac_kw=x[:, power], server_mass_c=x[:, mass])
+        cooling_kw=x[:, q], hvac_kw=x[:, power], server_mass_c=x[:, mass],
+        marginal_carbon_trajectory=carbon, net_carbon_trajectory=net_carbon)
 
 
 def fit_affine(plant, eqpt):

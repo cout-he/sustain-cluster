@@ -1,0 +1,29 @@
+{
+  "checkpoint": "checkpoints\\hrl_mpc_v3\\v3_G2_forward_sp_only_s123\\best_checkpoint.pt",
+  "output": "experiment_reports\\route_replay\\G2_large",
+  "train_index": 2,
+  "steps": [
+    4,
+    12,
+    20,
+    28,
+    36,
+    44,
+    52,
+    60
+  ],
+  "sampling": "largest-gpu",
+  "horizon": 16,
+  "seed": 123,
+  "start_utc": "2023-08-12 05:00:00",
+  "episode": 40,
+  "physics": "cooling_v3",
+  "sha256": "185e18a704b0136a9728b828ce92c768f1272c4ca345cec5c194c34327b9945d",
+  "workload_scale": 5,
+  "sla_usd": 10.0,
+  "carbon_price": 0.3,
+  "skipped": [],
+  "complete": true,
+  "cases": 8,
+  "branches": 36
+}

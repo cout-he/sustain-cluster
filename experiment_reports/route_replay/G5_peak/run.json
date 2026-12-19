@@ -1,0 +1,25 @@
+{
+  "checkpoint": "checkpoints\\hrl_mpc_v3\\v3_G5_full_multiperiod_s123\\best_checkpoint.pt",
+  "output": "experiment_reports\\route_replay\\G5_peak",
+  "train_index": 2,
+  "steps": [
+    128,
+    136,
+    144,
+    152
+  ],
+  "sampling": "largest-gpu",
+  "horizon": 16,
+  "seed": 123,
+  "start_utc": "2023-08-12 05:00:00",
+  "episode": 70,
+  "physics": "cooling_v3",
+  "sha256": "6f9d96a981c11c29c0d674de3e97a4fad9d12dc69aeca10c77074b0230309bcf",
+  "workload_scale": 5,
+  "sla_usd": 10.0,
+  "carbon_price": 0.3,
+  "skipped": [],
+  "complete": true,
+  "cases": 4,
+  "branches": 15
+}
